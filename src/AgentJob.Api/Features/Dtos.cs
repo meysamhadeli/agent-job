@@ -1,0 +1,362 @@
+using System.Text.Json;
+using AgentJob.Api.Data;
+using AgentJob.Api.Features.Applications;
+using AgentJob.Api.Features.Assistant;
+using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Scoring;
+
+namespace AgentJob.Api.Features;
+
+public sealed record ScanIssueDto(string Severity, string? Board, string? Term, string Message);
+
+public sealed record ScoreLineDto(string Key, string Label, int Weight, double Ratio, string? Note);
+
+public sealed record RuleResultDto(int Rule, string Text, string IfNotStated, string Result, string Evidence);
+
+public sealed record AiEvaluationDto(
+    string Verdict,
+    int Score,
+    string Summary,
+    IReadOnlyList<string> RedFlags,
+    IReadOnlyList<string> Gaps,
+    IReadOnlyList<string> Questions,
+    string Recommendation,
+    DateTimeOffset? EvaluatedAt);
+
+public sealed record ScanRunDto(
+    Guid Id,
+    Guid WorkspaceId,
+    string Trigger,
+    string Status,
+    string Stage,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? FinishedAt,
+    int FoundCount,
+    int NewCount,
+    int StrongMatchCount,
+    int RequestsCount,
+    IReadOnlyList<string> Terms,
+    IReadOnlyList<ScanIssueDto> Issues,
+    string? Error);
+
+public sealed record ListingStatsDto(
+    int Total,
+    int StrongMatches,
+    int New,
+    int Shortlisted,
+    int Applied,
+    int Interview,
+    int Rejected,
+    int Dismissed);
+
+public sealed record ListingCountsDto(
+    int Total,
+    int New,
+    int Shortlisted,
+    int Applied,
+    int Interview,
+    int Rejected,
+    int Dismissed,
+    int StrongMatches);
+
+public sealed record ListingSummaryDto(
+    Guid Id,
+    Guid WorkspaceId,
+    string Source,
+    string Title,
+    string Company,
+    string Location,
+    string? CompanyLogo,
+    string JobUrl,
+    string? DirectUrl,
+    DateOnly? PostedDate,
+    bool IsRemote,
+    string? JobType,
+    string? JobLevel,
+    decimal? SalaryMin,
+    decimal? SalaryMax,
+    string? SalaryCurrency,
+    string? SalaryInterval,
+    int Score,
+    bool Excluded,
+    string? ExcludedBy,
+    string Eligibility,
+    string? EligibilityReason,
+    string Liveness,
+    string? LivenessReason,
+    DateTimeOffset? LivenessCheckedAt,
+    string Status,
+    bool Starred,
+    bool HasDescription,
+    bool HasCoverLetter,
+    DateTimeOffset FirstSeenAt,
+    DateTimeOffset LastSeenAt);
+
+public sealed record ListingDetailDto(
+    Guid Id,
+    Guid WorkspaceId,
+    string Source,
+    string ExternalId,
+    string Title,
+    string Company,
+    string Location,
+    string? CompanyLogo,
+    string JobUrl,
+    string? DirectUrl,
+    string Ats,
+    DateOnly? PostedDate,
+    bool IsRemote,
+    string? JobType,
+    string? JobLevel,
+    string? WorkFromHomeType,
+    decimal? SalaryMin,
+    decimal? SalaryMax,
+    string? SalaryCurrency,
+    string? SalaryInterval,
+    string Description,
+    string? Emails,
+    string? Skills,
+    string? CompanyUrl,
+    string? CompanyIndustry,
+    string? JobFunction,
+    string? ExperienceRange,
+    string? CompanyRating,
+    int? CompanyReviewsCount,
+    string? CompanyNumEmployees,
+    string? CompanyRevenue,
+    string? CompanyAddresses,
+    string? CompanyDescription,
+    int Score,
+    bool Excluded,
+    string? ExcludedBy,
+    string Eligibility,
+    string? EligibilityReason,
+    string Liveness,
+    string? LivenessReason,
+    DateTimeOffset? LivenessCheckedAt,
+    IReadOnlyList<ScoreLineDto> ScoreLines,
+    IReadOnlyList<RuleResultDto> RuleResults,
+    AiEvaluationDto? AiEvaluation,
+    string Status,
+    bool Starred,
+    string Notes,
+    string CoverLetter,
+    DateTimeOffset? CoverLetterUpdatedAt,
+    DateTimeOffset FirstSeenAt,
+    DateTimeOffset LastSeenAt,
+    Guid? FirstRunId);
+
+public sealed record ListingPageDto(IReadOnlyList<ListingSummaryDto> Items, int Total, ListingCountsDto Counts, ApplicationStateCountsDto ApplicationCounts);
+
+public sealed record ApplicationStateCountsDto(
+    int All,
+    int ToApply,
+    int Running,
+    int NeedsYou,
+    int Applied,
+    int Failed,
+    int Cancelled);
+
+public sealed record WorkspaceSummaryDto(
+    Guid Id,
+    string Title,
+    string Goal,
+    int TotalListings,
+    int StrongMatches,
+    int NewListings,
+    int Shortlisted,
+    int Applied,
+    int Interview,
+    int Rejected,
+    int Dismissed,
+    int IntervalMinutes,
+    bool ScheduleEnabled,
+    DateTimeOffset? LastScanAt,
+    DateTimeOffset? NextScanAt,
+    bool Scanning,
+    string? LastRunStatus,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
+
+public sealed record WorkspaceDetailDto(
+    Guid Id,
+    string Title,
+    string Goal,
+    SearchProfile Profile,
+    SourceOptions SourceOptions,
+    string? CvFileName,
+    int CvTextLength,
+    string CvText,
+    int IntervalMinutes,
+    bool ScheduleEnabled,
+    DateTimeOffset? LastScanAt,
+    DateTimeOffset? NextScanAt,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    ListingStatsDto Stats,
+    ScanRunDto? ActiveRun,
+    ScanRunDto? LastRun);
+
+public sealed record CreateWorkspaceRequest(
+    string? Title,
+    string? Goal,
+    SearchProfile? Profile,
+    SourceOptions? SourceOptions,
+    int? IntervalMinutes,
+    bool? ScheduleEnabled);
+
+public sealed record UpdateWorkspaceRequest(
+    string? Title,
+    string? Goal,
+    SearchProfile? Profile,
+    SourceOptions? SourceOptions,
+    int? IntervalMinutes,
+    bool? ScheduleEnabled);
+
+public sealed record UpdateListingRequest(string? Status, bool? Starred, string? Notes, string? CoverLetter);
+
+public sealed record GenerateCoverLetterResponseDto(ListingDetailDto Listing, string Message);
+
+public sealed record AiEvaluationResponseDto(ListingDetailDto Listing, string Message);
+
+public sealed record CoverLetterFileDto(string FileName, byte[] Content);
+
+public sealed record CvUploadDto(string FileName, int Characters, IReadOnlyList<string> SuggestedSkills, string Preview);
+
+public sealed record AutofillMarkAppliedRequest(string? Url, string? Status = null);
+
+public sealed record AutofillMarkAppliedResultDto(
+    bool Found,
+    Guid? ListingId,
+    Guid? WorkspaceId,
+    string? Title,
+    string? Company,
+    string? Status,
+    string Message);
+
+public sealed record RefreshLogosResponseDto(int Updated);
+
+public sealed record StartScanResponseDto(ScanRunDto Run);
+
+public sealed record RescoreResponseDto(int Total, int StrongMatches);
+
+public static class DtoMapper
+{
+    public static ScanRunDto MapRun(ScanRun run)
+    {
+        var terms = WorkspaceJson.ReadList<string>(run.TermsJson);
+        var issues = WorkspaceJson.ReadList<ScanIssueDto>(run.IssuesJson);
+        return new ScanRunDto(
+            run.Id, run.WorkspaceId, run.Trigger, run.Status, run.Stage, run.StartedAt, run.FinishedAt,
+            run.FoundCount, run.NewCount, run.StrongMatchCount, run.RequestsCount, terms, issues, run.Error);
+    }
+
+    public static IReadOnlyList<ScoreLineDto> MapScoreLines(string scoreJson) =>
+        WorkspaceJson.ReadList<ScoreLine>(scoreJson)
+            .Select(line => new ScoreLineDto(line.Key, line.Label, line.Weight, line.Ratio, line.Note))
+            .ToList();
+
+    public static ListingSummaryDto MapSummary(Listing listing) => new(
+        listing.Id, listing.WorkspaceId, listing.Source, listing.Title, listing.Company, listing.Location,
+        listing.CompanyLogo, listing.JobUrl, listing.DirectUrl, listing.PostedDate, listing.IsRemote, listing.JobType,
+        listing.JobLevel, listing.SalaryMin, listing.SalaryMax, listing.SalaryCurrency, listing.SalaryInterval,
+        listing.Score, listing.Excluded, listing.ExcludedBy, listing.Eligibility, listing.EligibilityReason,
+        listing.Liveness, listing.LivenessReason, listing.LivenessCheckedAt,
+        listing.Status, listing.Starred,
+        !string.IsNullOrWhiteSpace(listing.Description), !string.IsNullOrWhiteSpace(listing.CoverLetter),
+        listing.FirstSeenAt, listing.LastSeenAt);
+
+    public static IReadOnlyList<RuleResultDto> MapRuleResults(string ruleResultsJson) =>
+        WorkspaceJson.ReadList<RuleResult>(ruleResultsJson)
+            .Select(rule => new RuleResultDto(rule.Rule, rule.Text, rule.IfNotStated, rule.Result, rule.Evidence))
+            .ToList();
+
+    public static ListingDetailDto MapDetail(Listing listing)
+    {
+        var raw = listing.RawJson;
+        return new ListingDetailDto(
+            listing.Id, listing.WorkspaceId, listing.Source, listing.ExternalId, listing.Title, listing.Company,
+            listing.Location, listing.CompanyLogo, listing.JobUrl, listing.DirectUrl,
+            AtsDetector.DetectForListing(listing.DirectUrl, listing.JobUrl), listing.PostedDate, listing.IsRemote,
+            listing.JobType, listing.JobLevel, listing.WorkFromHomeType, listing.SalaryMin, listing.SalaryMax,
+            listing.SalaryCurrency, listing.SalaryInterval, listing.Description, listing.Emails, listing.Skills,
+            listing.CompanyUrl, listing.CompanyIndustry,
+            RawText(raw, "job_function"),
+            RawText(raw, "experience_range"),
+            RawText(raw, "company_rating"),
+            RawInt(raw, "company_reviews_count"),
+            RawText(raw, "company_num_employees"),
+            RawText(raw, "company_revenue"),
+            RawText(raw, "company_addresses"),
+            RawText(raw, "company_description"),
+            listing.Score, listing.Excluded, listing.ExcludedBy,
+            listing.Eligibility, listing.EligibilityReason, listing.Liveness, listing.LivenessReason,
+            listing.LivenessCheckedAt, MapScoreLines(listing.ScoreJson),
+            MapRuleResults(listing.RuleResultsJson), MapAiEvaluation(listing), listing.Status, listing.Starred,
+            listing.Notes, listing.CoverLetter,
+            listing.CoverLetterUpdatedAt, listing.FirstSeenAt, listing.LastSeenAt, listing.FirstRunId);
+    }
+
+    /// <summary>Reads a scalar value from the stored JobSpy raw JSON, tolerating missing or odd types.</summary>
+    private static string? RawText(string? rawJson, string name)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson)) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(rawJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (!document.RootElement.TryGetProperty(name, out var value)) return null;
+            var text = value.ValueKind switch
+            {
+                JsonValueKind.String => value.GetString(),
+                JsonValueKind.Number => value.GetRawText(),
+                JsonValueKind.True => "true",
+                JsonValueKind.False => "false",
+                _ => null,
+            };
+            return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static int? RawInt(string? rawJson, string name)
+    {
+        var text = RawText(rawJson, name);
+        if (text is null) return null;
+        if (int.TryParse(text, out var direct)) return direct;
+        return double.TryParse(text, global::System.Globalization.NumberStyles.Float, global::System.Globalization.CultureInfo.InvariantCulture, out var number)
+            ? (int)Math.Round(number)
+            : null;
+    }
+
+    public static AiEvaluationDto? MapAiEvaluation(Listing listing)
+    {
+        if (string.IsNullOrWhiteSpace(listing.AiEvaluationJson) || listing.AiEvaluationJson.Trim() == "{}")
+            return null;
+        try
+        {
+            var evaluation = JsonSerializer.Deserialize<ListingAiEvaluation>(listing.AiEvaluationJson, WorkspaceJson.Options);
+            if (evaluation is null || string.IsNullOrWhiteSpace(evaluation.Verdict)) return null;
+            return new AiEvaluationDto(
+                evaluation.Verdict,
+                evaluation.Score,
+                evaluation.Summary,
+                evaluation.RedFlags ?? [],
+                evaluation.Gaps ?? [],
+                evaluation.Questions ?? [],
+                evaluation.Recommendation,
+                listing.AiEvaluatedAt);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public static ScanIssueDto MapIssue(ScanIssue issue) => new(issue.Severity, issue.Board, issue.Term, issue.Message);
+}
+
+public sealed record ScanIssue(string Severity, string? Board, string? Term, string Message);

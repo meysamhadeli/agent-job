@@ -1,0 +1,10 @@
+**/bin
+**/obj
+**/node_modules
+**/dist
+**/App_Data
+**/.vs
+**/*.user
+**/*.db
+**/*.db-shm
+**/*.db-wal

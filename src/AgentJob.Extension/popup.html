@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AgentJob Autofill</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      width: 300px;
+      margin: 0;
+      padding: 14px;
+      font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: #101418;
+      color: #e8eef5;
+    }
+    h1 { font-size: 15px; margin: 0 0 2px; }
+    p.sub { margin: 0 0 12px; color: #93a4b5; font-size: 12px; }
+    label { display: block; margin: 10px 0 4px; color: #b7c5d3; font-size: 12px; }
+    input[type="text"], select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 8px;
+      border-radius: 7px;
+      border: 1px solid #2a3542;
+      background: #18202a;
+      color: #e8eef5;
+      font: inherit;
+    }
+    .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+    .row input { accent-color: #4fa3ff; }
+    button {
+      margin-top: 12px;
+      width: 100%;
+      padding: 8px;
+      border-radius: 7px;
+      border: 0;
+      background: #2f7cf6;
+      color: #fff;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: #24303d; color: #cfe0f0; font-weight: 500; }
+    button.danger { color: #ffb4b4; }
+    .row-buttons { display: flex; gap: 8px; }
+    .row-buttons button { flex: 1; width: auto; margin-top: 12px; }
+    #status { margin-top: 10px; font-size: 12px; color: #93a4b5; min-height: 16px; word-break: break-word; }
+    #status.ok { color: #66d19e; }
+    #status.err { color: #ff8b8b; }
+  </style>
+</head>
+<body>
+  <h1>AgentJob Autofill</h1>
+  <p class="sub">Fills application forms from your profile. Never submits.</p>
+
+  <label for="apiBase">AgentJob API</label>
+  <input id="apiBase" type="text" placeholder="http://localhost:5229" />
+
+  <label for="trigger">Form fill button</label>
+  <select id="trigger">
+    <option value="auto">Fill automatically when a form appears</option>
+    <option value="off">Off</option>
+  </select>
+
+  <div class="row">
+    <input id="aiDraft" type="checkbox" />
+    <label for="aiDraft" style="margin: 0">AI fill icons for fields and cover letters</label>
+  </div>
+
+  <div class="row-buttons">
+    <button id="markApplied">Mark applied</button>
+    <button id="markRejected" class="secondary danger">Mark rejected</button>
+  </div>
+  <button id="check" class="secondary">Check connection</button>
+  <button id="save">Save settings</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "AgentJob Autofill",
+  "version": "1.0.8",
+  "description": "Fills job application forms from your AgentJob candidate profile. Runs in your own browser, never submits forms, never stores passwords.",
+  "permissions": ["storage", "activeTab"],
+  "host_permissions": [
+    "http://localhost:5229/*",
+    "http://127.0.0.1:5229/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AgentJob Autofill"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["lib/autofill_match.js", "content_autofill_fill.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["lib/autofill_match.js", "content_autofill.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
