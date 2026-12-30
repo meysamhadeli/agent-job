@@ -42,7 +42,8 @@ public sealed record BackupWorkspace(
     string? CvFileName,
     int IntervalMinutes,
     bool ScheduleEnabled,
-    List<BackupListing> Listings);
+    List<BackupListing> Listings,
+    string ResumeText = "");
 
 public sealed record BackupListing(
     string Source,
@@ -113,7 +114,8 @@ public sealed class BackupService(
                 workspace.CvFileName,
                 workspace.IntervalMinutes,
                 workspace.ScheduleEnabled,
-                items.Select(ToBackupListing).ToList());
+                items.Select(ToBackupListing).ToList(),
+                workspace.ResumeText);
         }).ToList();
         var candidate = candidateRow is null
             ? null
@@ -249,6 +251,7 @@ public sealed class BackupService(
                     SourceOptionsJson = WorkspaceJson.Write(WorkspaceJson.ReadSourceOptions(incoming.SourceOptionsJson)),
                     CvText = incoming.CvText ?? "",
                     CvFileName = incoming.CvFileName,
+                    ResumeText = WorkspaceResume.Clean(incoming.ResumeText),
                     IntervalMinutes = Math.Clamp(incoming.IntervalMinutes <= 0 ? 720 : incoming.IntervalMinutes, 1, 10080),
                     ScheduleEnabled = false,
                     CreatedAt = now,

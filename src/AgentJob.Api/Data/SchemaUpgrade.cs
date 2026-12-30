@@ -82,6 +82,22 @@ public static class SchemaUpgrade
                 "ALTER TABLE \"Listings\" ADD COLUMN \"AiEvaluatedAt\" INTEGER NULL;",
                 cancellationToken);
         }
+        await EnsureColumnAsync(db, "Listings", "CompanyUrlDirect", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "CompanyAddresses", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "CompanyNumEmployees", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "CompanyRevenue", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "CompanyDescription", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "CompanyRating", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "CompanyReviewsCount", "INTEGER NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "JobFunction", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "ExperienceRange", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "ListingType", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "PostedText", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "ApplicantsText", "TEXT NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "ApplicantsCount", "INTEGER NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "VacancyCount", "INTEGER NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "EasyApply", "INTEGER NULL", cancellationToken);
+        await EnsureColumnAsync(db, "Listings", "ApplyUrlCheckedAt", "INTEGER NULL", cancellationToken);
         await db.Database.ExecuteSqlRawAsync(
             """
             CREATE TABLE IF NOT EXISTS "CompanyLogos" (
@@ -99,6 +115,7 @@ public static class SchemaUpgrade
                 "ALTER TABLE \"Workspaces\" ADD COLUMN \"CvFilePath\" TEXT NULL;",
                 cancellationToken);
         }
+        await EnsureColumnAsync(db, "Workspaces", "ResumeText", "TEXT NOT NULL DEFAULT ''", cancellationToken);
 
         await db.Database.ExecuteSqlRawAsync(
             """
@@ -247,6 +264,18 @@ public static class SchemaUpgrade
             }
         }
         if (salaryChanged) await db.SaveChangesAsync(cancellationToken);    }
+
+    private static async Task EnsureColumnAsync(
+        AgentJobDb db,
+        string table,
+        string column,
+        string definition,
+        CancellationToken cancellationToken)
+    {
+        if (await HasColumnAsync(db, table, column, cancellationToken)) return;
+        var sql = "ALTER TABLE \"" + table + "\" ADD COLUMN \"" + column + "\" " + definition + ";";
+        await db.Database.ExecuteSqlRawAsync(sql, cancellationToken);
+    }
 
     private static async Task<bool> HasColumnAsync(
         AgentJobDb db,

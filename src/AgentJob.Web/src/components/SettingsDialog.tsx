@@ -1,26 +1,28 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { errorMessage } from '../format';
-import { CloseIcon, DownloadIcon } from '../icons';
-import type { AppSettings, RestoreResult } from '../types';
+import { CloseIcon } from '../icons';
+import type { AppSettings } from '../types';
 import CandidatePanel from './CandidatePanel';
+import CrawlerPanel from './CrawlerPanel';
+import ProxyPanel from './ProxyPanel';
 
 interface Props {
   workspaceId?: string | null;
   onClose: () => void;
-  onRestored: () => void;
   onOpenAssistant: () => void;
 }
 
-type SettingsTab = 'candidate' | 'assistant' | 'data';
+type SettingsTab = 'candidate' | 'assistant' | 'crawler' | 'proxy';
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'candidate', label: 'Candidate facts' },
   { id: 'assistant', label: 'AI assistant' },
-  { id: 'data', label: 'Data & backups' },
+  { id: 'crawler', label: 'Job crawler' },
+  { id: 'proxy', label: 'Proxy' },
 ];
 
-export default function SettingsDialog({ workspaceId, onClose, onRestored, onOpenAssistant }: Props) {
+export default function SettingsDialog({ workspaceId, onClose, onOpenAssistant }: Props) {
   const [tab, setTab] = useState<SettingsTab>('candidate');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -28,11 +30,6 @@ export default function SettingsDialog({ workspaceId, onClose, onRestored, onOpe
   const [testingAi, setTestingAi] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
-  const [backupFile, setBackupFile] = useState<File | null>(null);
-  const [restoring, setRestoring] = useState(false);
-  const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(null);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -98,31 +95,6 @@ export default function SettingsDialog({ workspaceId, onClose, onRestored, onOpe
     }
   }
 
-  async function restoreBackup() {
-    if (!backupFile) {
-      setError('Choose a backup file first.');
-      return;
-    }
-    if (restoreMode === 'replace' && !window.confirm('Replace all workspaces and listings with this backup? This cannot be undone.')) {
-      return;
-    }
-    setRestoring(true);
-    setError(null);
-    setStatus(null);
-    setRestoreResult(null);
-    try {
-      const text = await backupFile.text();
-      const parsed = JSON.parse(text) as unknown;
-      const result = await api.restoreBackup(parsed, restoreMode);
-      setRestoreResult(result);
-      onRestored();
-    } catch (caught) {
-      setError(caught instanceof SyntaxError ? 'The selected file is not valid JSON.' : errorMessage(caught));
-    } finally {
-      setRestoring(false);
-    }
-  }
-
   return (
     <div
       className="dialog-backdrop"
@@ -134,7 +106,10 @@ export default function SettingsDialog({ workspaceId, onClose, onRestored, onOpe
         <header className="dialog-head">
           <div>
             <h2 id="settings-dialog-title">Settings</h2>
-            <p>AI assistant and local data. Resume and cover letter preferences live in each workspace's settings.</p>
+            <p>
+              AI assistant, job crawler and local data. Resume and cover letter preferences live in each
+              workspace's settings.
+            </p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
             <CloseIcon />
@@ -229,66 +204,22 @@ export default function SettingsDialog({ workspaceId, onClose, onRestored, onOpe
             </form>
           )}
 
-          {tab === 'data' && (
-          <section className="form-section">
-            <h3>Data and backups</h3>
-            <p className="section-note">
-              A backup contains every workspace, profile, CV text, and listing with its status, notes, and cover letter. API keys are not included.
-            </p>
-            <div className="settings-actions">
-              <a className="btn ghost small icon-text" href={api.backupUrl()} download>
-                <DownloadIcon /> Download backup
-              </a>
-            </div>
+          {settings && tab === 'crawler' && (
+            <CrawlerPanel
+              settings={settings}
+              saving={saving}
+              onChange={(crawler) => update('crawler', crawler)}
+              onSave={(event) => void saveSettings(event)}
+            />
+          )}
 
-            <div className="field-grid">
-              <div className="field">
-                <label htmlFor="backup-file">Restore from backup</label>
-                <label className="file-picker">
-                  <input
-                    id="backup-file"
-                    type="file"
-                    accept=".json,application/json"
-                    disabled={restoring}
-                    onChange={(event) => {
-                      const file = event.target.files?.[0] ?? null;
-                      setBackupFile(file);
-                      setRestoreResult(null);
-                      event.target.value = '';
-                    }}
-                  />
-                  <span>{backupFile ? backupFile.name : 'Choose backup JSON'}</span>
-                </label>
-              </div>
-              <div className="field">
-                <label htmlFor="restore-mode">Restore mode</label>
-                <select
-                  id="restore-mode"
-                  value={restoreMode}
-                  onChange={(event) => setRestoreMode(event.target.value as 'merge' | 'replace')}
-                >
-                  <option value="merge">Merge with current data</option>
-                  <option value="replace">Replace all current data</option>
-                </select>
-              </div>
-            </div>
-            <div className="settings-actions">
-              <button
-                type="button"
-                className="btn subtle small"
-                disabled={!backupFile || restoring}
-                onClick={() => void restoreBackup()}
-              >
-                {restoring ? 'Restoring…' : 'Restore backup'}
-              </button>
-            </div>
-            {restoreResult && (
-              <p className="saved-note" role="status">
-                Restored {restoreResult.workspaces} workspace{restoreResult.workspaces === 1 ? '' : 's'} and{' '}
-                {restoreResult.listings} listing{restoreResult.listings === 1 ? '' : 's'} ({restoreResult.mode}).
-              </p>
-            )}
-          </section>
+          {settings && tab === 'proxy' && (
+            <ProxyPanel
+              settings={settings}
+              saving={saving}
+              onChange={(changes) => setSettings((current) => (current ? { ...current, ...changes } : current))}
+              onSave={(event) => void saveSettings(event)}
+            />
           )}
 
           {status && <p className="saved-note" role="status">{status}</p>}

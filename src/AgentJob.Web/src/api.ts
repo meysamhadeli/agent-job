@@ -8,6 +8,7 @@ import type {
   Contact,
   CvUploadResult,
   Diagnostics,
+  DraftDescriptionResult,
   FindContactsResponse,
   Health,
   ListingDetail,
@@ -16,6 +17,7 @@ import type {
   LivenessBatchResult,
   RestoreResult,
   ScanRun,
+  SuggestSearchTermsResult,
   TelegramTestResult,
   WorkspaceDetail,
   WorkspacePayload,
@@ -89,9 +91,46 @@ export const api = {
     request<{ run: ScanRun }>(`/workspaces/${id}/scan`, { method: 'POST' }),
   cancelScan: (id: string) =>
     request<void>(`/workspaces/${id}/scan/cancel`, { method: 'POST' }),
+  retryScanNow: (id: string) =>
+    request<void>(`/workspaces/${id}/scan/retry`, { method: 'POST' }),
+  skipScanBoard: (id: string, board: string) =>
+    request<void>(`/workspaces/${id}/scan/skip`, { method: 'POST', body: JSON.stringify({ board }) }),
+  suggestSearchTerms: (
+    id: string | null,
+    payload: { description: string; location?: string; country?: string; exclude?: boolean; resumeText?: string },
+  ) =>
+    request<SuggestSearchTermsResult>(id ? `/workspaces/${id}/suggest-terms` : '/workspaces/suggest-terms', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  draftDescription: (
+    id: string | null,
+    payload: {
+      exclude?: boolean;
+      description?: string;
+      wantDescription?: string;
+      location?: string;
+      country?: string;
+      resumeText?: string;
+      terms?: string[];
+      boards?: string[];
+      hoursOld?: number | null;
+      remoteOnly?: boolean;
+      jobType?: string;
+      excludeKeywords?: string[];
+      excludeDescription?: string;
+      seniority?: string;
+      workModes?: string[];
+    },
+  ) =>
+    request<DraftDescriptionResult>(id ? `/workspaces/${id}/draft-description` : '/workspaces/draft-description', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   checkWorkspaceLiveness: (id: string, payload?: { listingIds?: string[]; limit?: number }) =>
     request<LivenessBatchResult>(`/workspaces/${id}/liveness`, { method: 'POST', body: JSON.stringify(payload ?? {}) }),
   getRun: (id: string) => request<ScanRun>(`/runs/${id}`),
+  listRuns: (workspaceId: string, take = 8) => request<ScanRun[]>(`/workspaces/${workspaceId}/runs?take=${take}`),
   listListings: (workspaceId: string, filters: ListingFilters, skip = 0) =>
     request<ListingPage>(`/workspaces/${workspaceId}/listings?${listingQuery(filters, skip)}`),
   getListing: (id: string) => request<ListingDetail>(`/listings/${id}`),
@@ -101,6 +140,8 @@ export const api = {
     request<ListingDetail>(`/listings/${id}/liveness`, { method: 'POST' }),
   evaluateListingAi: (id: string) =>
     request<{ listing: ListingDetail; message: string }>(`/listings/${id}/ai-evaluate`, { method: 'POST' }),
+  resolveListingApplyUrl: (id: string) =>
+    request<{ url: string; employer: boolean }>(`/listings/${id}/apply-url`, { method: 'POST' }),
   exportUrl: (workspaceId: string, format: 'csv' | 'json' = 'csv') =>
     `${API_BASE}/api/workspaces/${workspaceId}/export?format=${format}`,
 

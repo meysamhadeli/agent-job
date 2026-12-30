@@ -8,6 +8,8 @@ export interface SearchProfile {
   minSalary: number | null;
   currency: string;
   excludeKeywords: string[];
+  /** Free-text "describe what you don't want"; keywords are extracted from it for exclusions. */
+  excludeDescription: string;
   hardRules: string;
   notes: string;
   coverLetterLanguage: string;
@@ -20,6 +22,8 @@ export interface SearchProfile {
 export interface SourceOptions {
   boards: string[];
   terms: string[];
+  /** Free-text "describe the job you want" input; the planner and AI turn it into search terms. */
+  description: string;
   location: string;
   resultsPerTerm: number;
   hoursOld: number | null;
@@ -27,8 +31,19 @@ export interface SourceOptions {
   easyApplyOnly: boolean;
   jobType: string;
   indeedCountry: string;
-  fetchDescriptions: boolean;
-  maxDetailsPerRun: number;
+  /** Not edited in the dialog: the backend default (100) is the best value. */
+  maxDetailsPerRun?: number;
+}
+
+export interface SuggestSearchTermsResult {
+  keywords: string[];
+  terms: string[];
+  aiUsed: boolean;
+}
+
+export interface DraftDescriptionResult {
+  description: string;
+  aiUsed: boolean;
 }
 
 export interface ScanIssue {
@@ -36,6 +51,9 @@ export interface ScanIssue {
   board: string | null;
   term: string | null;
   message: string;
+  /** When a rate-limited board is asked again; only set on the slow-down warnings. */
+  retryAt?: string | null;
+  retrySeconds?: number | null;
 }
 
 export interface ScanRun {
@@ -97,6 +115,8 @@ export interface WorkspaceDetail {
   cvFileName: string | null;
   cvTextLength: number;
   cvText: string;
+  /** Pasted resume text: the only resume text AI drafts and scoring read. */
+  resumeText: string;
   intervalMinutes: number;
   scheduleEnabled: boolean;
   lastScanAt: string | null;
@@ -106,6 +126,8 @@ export interface WorkspaceDetail {
   stats: ListingStats;
   activeRun: ScanRun | null;
   lastRun: ScanRun | null;
+  /** True while the API is still finishing listings (logos, descriptions, scores) in the background. */
+  polishing: boolean;
 }
 
 export interface WorkspacePayload {
@@ -113,6 +135,8 @@ export interface WorkspacePayload {
   goal: string;
   profile: SearchProfile;
   sourceOptions: SourceOptions;
+  /** Pasted resume text: the only resume text AI drafts and scoring read. */
+  resumeText: string;
   intervalMinutes: number;
   scheduleEnabled: boolean;
 }
@@ -160,6 +184,13 @@ export interface ListingSummary {
   hasCoverLetter: boolean;
   firstSeenAt: string;
   lastSeenAt: string;
+  workFromHomeType: string | null;
+  postedText: string | null;
+  applicantsText: string | null;
+  applicantsCount: number | null;
+  listingType: string | null;
+  /** True when the posting applies on the board itself (Easy Apply / Einfach bewerben). */
+  easyApply: boolean | null;
 }
 
 export interface ScoreLine {
@@ -196,10 +227,11 @@ export interface LivenessBatchResult {
   uncertain: number;
 }
 
-export interface ListingDetail extends Omit<ListingSummary, 'hasDescription'> {
+export interface ListingDetail extends Omit<ListingSummary, 'hasDescription' | 'workFromHomeType'> {
   externalId: string;
   ats: string;
   workFromHomeType: string | null;
+  vacancyCount: number | null;
   description: string;
   emails: string | null;
   skills: string | null;
@@ -241,6 +273,22 @@ export interface AppSettings {
   aiModel: string;
   autofillFieldPatternsJson: string;
   autofillOptionSynonymsJson: string;
+  crawler: CrawlerSettings;
+  crawlerDefaults: CrawlerSettings;
+  proxyEnabled: boolean;
+  proxies: string[];
+}
+
+export interface CrawlerSettings {
+  linkedInResultsPerRequest: number;
+  linkedInSearchPageDelayMilliseconds: number;
+  linkedInPageDelayMilliseconds: number;
+  linkedInPageBudgetSeconds: number;
+  rateLimitRetryCount: number;
+  rateLimitRetryDelaySeconds: number;
+  rateLimitCooldownMinutes: number;
+  searchBudgetMinutes: number;
+  batchParallelism: number;
 }
 
 export interface CandidateProfile {
@@ -445,7 +493,7 @@ export interface ListingPage {
 
 export interface Health {
   status: string;
-  jobspy: {
+  crawler: {
     ok: boolean;
     name: string;
     version: string | null;

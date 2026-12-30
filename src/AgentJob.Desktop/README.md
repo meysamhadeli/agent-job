@@ -1,6 +1,6 @@
-# AgentJob Desktop
+# agent-job Desktop
 
-Windows desktop build of AgentJob. Electron wraps the existing React interface
+Windows desktop build of agent-job. Electron wraps the existing React interface
 and starts the C# ASP.NET Core API as a local child process, so one installer
 provides the full app.
 
@@ -49,5 +49,5 @@ Other scripts:
   with `AGENTJOB_API_URL`; change the local port with `AGENTJOB_API_PORT`.
 - The API listens on `http://localhost:5229` by default so the Chrome/Edge
   autofill extension can connect without reconfiguration.
-- JobSpy still needs `uv`/`uvx` on `PATH`, and Playwright browser sessions still
-  need Playwright's Chromium cache; these are not bundled in the installer.
+- Playwright browser sessions still need Playwright's Chromium cache; it is not
+  bundled in the installer.

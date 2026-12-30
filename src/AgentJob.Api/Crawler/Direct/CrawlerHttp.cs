@@ -1,0 +1,191 @@
+using AgentJob.Api.Features.Common;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+
+namespace AgentJob.Api.Crawler;
+
+public sealed record CrawlerHttpRequest(
+    HttpMethod Method,
+    string Url,
+    IReadOnlyDictionary<string, string>? Headers = null,
+    string? Body = null,
+    string? ContentType = null,
+    bool ClearCookies = false,
+    bool AllowAutoRedirect = true);
+
+public sealed record CrawlerHttpResult(int StatusCode, string Body, string? Error = null, string? FinalUrl = null);
+
+/// <summary>HTTP transport of one board scraper.</summary>
+public interface ICrawlerHttp
+{
+    /// <summary>True when more than one distinct proxy is configured; the scraper skips its page pause then.</summary>
+    bool Rotates { get; }
+
+    Task<CrawlerHttpResult> SendAsync(CrawlerHttpRequest request, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Direct HTTP session: each request goes through the next
+/// configured proxy, a 429 (or a 403 with proxies) tries the next address, and connection failures
+/// rotate to the next proxy. Cookies stay in one session jar, except for LinkedIn which clears them
+/// on every request. The app always bypasses the operating system proxy (SystemProxySwitch).
+/// </summary>
+public sealed class CrawlerHttpSession(
+    CrawlerOptions options,
+    IReadOnlyList<string> proxies,
+    ILogger? logger = null) : ICrawlerHttp
+{
+    private const int MaxAttempts = 3;
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+
+    private readonly CookieContainer _cookies = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Proxy, bool Cookies, bool Redirect), HttpClient> _clients = new();
+    private int _proxyIndex = -1;
+
+    public bool Rotates => proxies.Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1;
+
+    public async Task<CrawlerHttpResult> SendAsync(CrawlerHttpRequest request, CancellationToken cancellationToken = default)
+    {
+        string? lastError = null;
+        for (var attempt = 0; attempt < MaxAttempts; attempt++)
+        {
+            var proxy = proxies.Count == 0 ? null : proxies[NextProxyIndex() % proxies.Count];
+            CrawlerHttpResult result;
+            try
+            {
+                result = await SendOnceAsync(request, proxy, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                // A timed-out request is not retried inside the session; the scan's throttle
+                // handling waits a cooldown and asks the batch again.
+                return new CrawlerHttpResult(0, "", "The request timed out");
+            }
+            catch (HttpRequestException error)
+            {
+                lastError = proxy is null
+                    ? $"Max retries exceeded (connection failed: {error.Message})"
+                    : $"ProxyError: Unable to connect to proxy {proxy}: {error.Message}";
+                if (proxies.Count > 0 && attempt < MaxAttempts - 1)
+                {
+                    logger?.LogDebug("Board request through proxy {Proxy} failed: {Error}", proxy, error.Message);
+                    continue;
+                }
+                return new CrawlerHttpResult(0, "", lastError);
+            }
+
+            if (result.Error is not null)
+            {
+                lastError = result.Error;
+                if (proxies.Count > 0 && attempt < MaxAttempts - 1) continue;
+                return result;
+            }
+
+            var retryable = result.StatusCode == 429 || (result.StatusCode == 403 && proxies.Count > 0);
+            if (retryable && proxies.Count > 0 && attempt < MaxAttempts - 1)
+            {
+                // A rotating proxy gives the next attempt a new exit address.
+                logger?.LogDebug("Board answered HTTP {Code} through proxy {Proxy}; retrying on the next proxy", result.StatusCode, proxy);
+                continue;
+            }
+            // Without proxies a 429 is returned straight away: the scan already pauses 30 s, 60 s
+            // and then cools the board down, so hammering the same address again immediately would
+            // only extend the rate limit.
+            return result;
+        }
+        return new CrawlerHttpResult(0, "", lastError ?? "The board request failed");
+    }
+
+    private int NextProxyIndex() => Interlocked.Increment(ref _proxyIndex);
+
+    private async Task<CrawlerHttpResult> SendOnceAsync(
+        CrawlerHttpRequest request,
+        string? proxy,
+        CancellationToken cancellationToken)
+    {
+        var client = Client(proxy, !request.ClearCookies, request.AllowAutoRedirect);
+        using var message = new HttpRequestMessage(request.Method, request.Url)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+        };
+        message.Headers.ExpectContinue = false;
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (request.Headers is not null)
+            foreach (var (key, value) in request.Headers)
+                if (!string.IsNullOrWhiteSpace(value)) headers[key] = value;
+        // Boards that publish their own user agent (Indeed's GraphQL endpoint only answers the
+        // mobile app string) must not be overridden with the configured desktop Chrome agent.
+        if (!string.IsNullOrWhiteSpace(options.UserAgent) && !headers.ContainsKey("user-agent"))
+            headers["user-agent"] = options.UserAgent;
+        foreach (var (key, value) in headers)
+        {
+            if (key.Equals("content-type", StringComparison.OrdinalIgnoreCase)) continue;
+            message.Headers.TryAddWithoutValidation(key, value);
+        }
+
+        if (request.Body is not null)
+        {
+            var content = new ByteArrayContent(Encoding.UTF8.GetBytes(request.Body));
+            content.Headers.ContentType = MediaTypeHeaderValue.Parse(request.ContentType ?? "application/json");
+            message.Content = content;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(RequestTimeout);
+        using var response = await client.SendAsync(message, HttpCompletionOption.ResponseContentRead, timeout.Token);
+        var body = await response.Content.ReadAsStringAsync(timeout.Token);
+        return new CrawlerHttpResult(
+            (int)response.StatusCode,
+            body,
+            null,
+            response.RequestMessage?.RequestUri?.ToString());
+    }
+
+    /// <summary>
+    /// One HttpClient per (proxy, cookie mode, redirect mode): a fresh client per request would
+    /// repeat the TCP and TLS handshake on every board page, which is both slower and easier for
+    /// the board to spot than a session that keeps its connection alive.
+    /// </summary>
+    private HttpClient Client(string? proxy, bool useCookies, bool allowRedirect)
+    {
+        var key = (proxy ?? "", useCookies, allowRedirect);
+        return _clients.GetOrAdd(key, _ =>
+        {
+            var handler = new SocketsHttpHandler
+            {
+                AutomaticDecompression = DecompressionMethods.All,
+                AllowAutoRedirect = allowRedirect,
+                MaxAutomaticRedirections = 5,
+                UseCookies = useCookies,
+                CookieContainer = useCookies ? _cookies : new CookieContainer(),
+                Proxy = proxy is null ? SystemProxySwitch.Instance : BuildProxy(proxy),
+                UseProxy = true,
+                ConnectTimeout = TimeSpan.FromSeconds(6),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            };
+            return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+        });
+    }
+
+    private static WebProxy BuildProxy(string value)
+    {
+        var text = value.Contains("://", StringComparison.Ordinal) ? value : "http://" + value;
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri)) return new WebProxy(value);
+        var proxy = new WebProxy(uri);
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            var parts = uri.UserInfo.Split(':', 2);
+            proxy.Credentials = new NetworkCredential(
+                Uri.UnescapeDataString(parts[0]),
+                parts.Length > 1 ? Uri.UnescapeDataString(parts[1]) : "");
+        }
+        return proxy;
+    }
+}

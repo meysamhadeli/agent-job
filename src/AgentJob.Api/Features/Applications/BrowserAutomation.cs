@@ -22,13 +22,13 @@ public sealed class BrowserAutomation(
     };
 
     /// <summary>Mask the automation markers Playwright leaves on a Chromium page.</summary>
-    private const string DesktopFingerprintScript = """
+    internal const string DesktopFingerprintScript = """
         Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
         Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
         Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
         """;
 
-    private static string BuildDesktopUserAgent(string? executablePath)
+    internal static string BuildDesktopUserAgent(string? executablePath)
     {
         var major = 131;
         if (!string.IsNullOrWhiteSpace(executablePath))
@@ -143,7 +143,7 @@ public sealed class BrowserAutomation(
             _headless = current.BrowserHeadless;
             ClearRestoreSession(profileDirectory);
 
-            var bundled = FindBundledChromium();
+            var bundled = FindChromiumExecutable();
             var options = new BrowserTypeLaunchPersistentContextOptions
             {
                 // Always use Playwright's bundled Chromium. Never attach to the user's installed Google Chrome.
@@ -205,7 +205,7 @@ public sealed class BrowserAutomation(
     /// expected build is missing, the newest installed build is reused instead of failing or
     /// falling back to the system browser.
     /// </summary>
-    private string? FindBundledChromium()
+    internal static string? FindChromiumExecutable()
     {
         var configured = Environment.GetEnvironmentVariable("PLAYWRIGHT_CHROMIUM_EXECUTABLE");
         if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))

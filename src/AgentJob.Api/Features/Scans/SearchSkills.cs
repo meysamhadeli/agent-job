@@ -4,8 +4,8 @@ using System.Text.RegularExpressions;
 namespace AgentJob.Api.Features.Scans;
 
 /// <summary>
-/// One job-search skill: markdown knowledge the AI reads when it plans JobSpy queries.
-/// A skill either applies everywhere (no boards, the generic base) or to named JobSpy boards.
+/// One job-search skill: markdown knowledge the AI reads when it plans board queries.
+/// A skill either applies everywhere (no boards, the generic base) or to named boards.
 /// </summary>
 public sealed record SearchSkill(
     string Name,
@@ -317,8 +317,8 @@ public static class SearchSkills
     public static IReadOnlyList<SearchSkill> Defaults() =>
     [
         new("generic", "Generic job search", [],
-            "How to turn candidate keywords into JobSpy search terms:\n" +
-            "Every query is sent to the JobSpy MCP server, which searches these boards: LinkedIn, Indeed, Glassdoor, ZipRecruiter, Bayt, Naukri, BDJobs, HelloWork and Seek.\n" +
+            "How to turn candidate keywords into job-board search terms:\n" +
+            "Every query is sent to the app's job-board crawler, which searches these boards: LinkedIn, Indeed, Xing, Bayt, Naukri, BDJobs, HelloWork and Seek.\n" +
             "Start from the candidate's own keywords verbatim, then add wording variants that postings actually use.\n" +
             "Search phrases are 1-4 words matched against title and description, never sentences, boolean expressions, or lists.\n" +
             "Add the local-language job title for the target country (German: Entwickler, Softwareentwickler, Ingenieur, KI; Dutch: Ontwikkelaar; French: Développeur).\n" +
@@ -326,24 +326,21 @@ public static class SearchSkills
             "Use the CV to add the strongest skills that the keywords do not mention, paired with the first keyword.\n" +
             "Skip skills the CV does not contain, company names, salaries, locations, and single letters.\n" +
             "Keep the list tight: a few high-signal queries find more useful postings than many near-duplicates."),
-        new("linkedin", "LinkedIn (via JobSpy)", ["linkedin"],
+        new("linkedin", "LinkedIn", ["linkedin"],
             "LinkedIn matches the query against the job title and description.\n" +
             "German titles on LinkedIn usually use \"(m/w/d)\" or \"(all genders)\" suffixes; the plain role word still matches.\n" +
             "LinkedIn rate-limits aggressive paging (HTTP 429); prefer fewer, broader terms with a larger results_wanted and let detail fetches come from the cached search.\n" +
             "English titles are common even for German jobs, so include both English and German variants."),
-        new("indeed", "Indeed (via JobSpy)", ["indeed"],
+        new("indeed", "Indeed", ["indeed"],
             "Indeed accepts a country code and matches keywords anywhere in the posting, so broad technology queries work well.\n" +
             "Indeed sometimes lists jobs already expired or reposted; treat repeated postings as the same role.\n" +
             "Local-language queries return the German-market listings most reliably."),
-        new("glassdoor", "Glassdoor (via JobSpy)", ["glassdoor"],
-            "Glassdoor needs the matching country code (country_indeed) to pick the right country site.\n" +
-            "It matches keywords across the description, so broad technology queries work; English titles dominate.\n" +
-            "Glassdoor blocks direct requests often; expect gaps and retry on a later scan."),
-        new("zip_recruiter", "ZipRecruiter (via JobSpy)", ["zip_recruiter"],
-            "ZipRecruiter is strongest in the United States; use it for US locations.\n" +
-            "Keywords match title and description; broad technology queries return the most results."),
-        new("regional", "Regional JobSpy boards", ["bayt", "naukri", "bdjobs", "hellowork", "seek"],
-            "Regional JobSpy boards cover specific markets: Bayt (Middle East), Naukri (India), BDJobs (Bangladesh), HelloWork (France), Seek (Australia/New Zealand).\n" +
+        new("xing", "Xing", ["xing"],
+            "Xing is the German-speaking market: a free-text location (Germany, Deutschland or a city) and German job titles work best.\n" +
+            "Xing matches keywords against title and description; German role words such as Softwareentwickler or Entwickler find more postings.\n" +
+            "Xing often needs a German exit IP; without a working proxy its search may be blocked, so expect gaps on a blocked run."),
+        new("regional", "Regional job boards", ["bayt", "naukri", "bdjobs", "hellowork", "seek"],
+            "Regional job boards cover specific markets: Bayt (Middle East), Naukri (India), BDJobs (Bangladesh), HelloWork (France), Seek (Australia/New Zealand).\n" +
             "Match the search language to the board's market and keep the location set to that country."),
     ];
 }

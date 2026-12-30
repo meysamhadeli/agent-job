@@ -353,9 +353,7 @@ public static class ContactNoteGenerator
         var company = string.IsNullOrWhiteSpace(listing.Company) ? "your team" : listing.Company.Trim();
         var skills = profile.Skills.Count > 0
             ? string.Join(", ", profile.Skills.Take(3))
-            : workspace.CvText.Length > 0
-                ? ""
-                : "";
+            : "";
         var skillLine = skills.Length > 0 ? $" My work covers {skills}." : "";
         var note = $"{greeting} I saw the {role} opening at {company} and I'm interested.{skillLine} I'd love to connect and share how I could help.";
         if (fullName.Length > 0) note += $" — {fullName}";

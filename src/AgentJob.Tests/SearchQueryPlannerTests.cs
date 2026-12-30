@@ -30,8 +30,22 @@ public class SearchQueryPlannerTests
         Assert.Contains("C# Entwickler", plan.Queries);
         Assert.Contains("KI Entwickler", plan.Queries);
         Assert.Contains("AI Engineer", plan.Queries);
+        Assert.Equal(20, SourceOptions.MaxTerms);
         Assert.True(plan.Queries.Count <= SourceOptions.MaxTerms);
         Assert.Equal(plan.Queries.Count, plan.Queries.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
+
+    [Fact]
+    public void Compose_fills_up_to_twenty_terms()
+    {
+        var primary = new[] { "C#", ".NET", "AI Engineer" };
+        var preferred = Enumerable.Range(1, 12).Select(n => $"AI role {n}").ToList();
+        var fallback = Enumerable.Range(1, 14).Select(n => $"C# variant {n}").ToList();
+
+        var terms = SearchQueryPlanner.Compose(primary, preferred, fallback, SourceOptions.MaxTerms);
+
+        Assert.Equal(20, terms.Count);
+        Assert.Equal(["C#", ".NET", "AI Engineer"], terms.Take(3));
     }
 
     [Fact]
@@ -104,5 +118,117 @@ public class SearchQueryPlannerTests
 
         Assert.Equal(["C# .NET Entwickler"], plan.Keywords);
         Assert.Contains("C# .NET Entwickler", plan.Queries);
+    }
+
+    [Fact]
+    public void Description_yields_role_phrases_and_skill_keywords()
+    {
+        var keywords = SearchQueryPlanner.KeywordsFromDescription(
+            "Senior .NET backend developer building AI features with C# and Azure, hybrid in Berlin");
+
+        Assert.Contains(".NET backend developer", keywords);
+        Assert.Contains(".NET", keywords);
+        Assert.Contains("C#", keywords);
+        Assert.Contains("Azure", keywords);
+        Assert.DoesNotContain(keywords, keyword => keyword.Contains("Senior", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Description_drives_the_plan_when_no_terms_are_set()
+    {
+        var plan = SearchQueryPlanner.Build(
+            goal: "Find C# and .NET roles",
+            terms: [],
+            roles: ["Developer"],
+            location: "Germany",
+            country: "DE",
+            description: "I want a backend developer role working with C# and .NET");
+
+        Assert.Contains("backend developer", plan.Keywords, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("C#", plan.Keywords);
+        Assert.DoesNotContain("Developer", plan.Keywords);
+        Assert.Equal(plan.Keywords, plan.Queries.Take(plan.Keywords.Count));
+    }
+
+    [Fact]
+    public void Description_keywords_are_added_next_to_explicit_terms()
+    {
+        var plan = SearchQueryPlanner.Build(
+            goal: "",
+            terms: ["C#"],
+            roles: [],
+            location: "London",
+            country: "GB",
+            description: "Backend developer with Docker experience");
+
+        Assert.Equal("C#", plan.Keywords[0]);
+        Assert.Contains("Backend developer", plan.Keywords);
+        Assert.Contains("Docker", plan.Keywords);
+    }
+
+    [Fact]
+    public void German_description_role_titles_stay_in_german()
+    {
+        var keywords = SearchQueryPlanner.KeywordsFromDescription(
+            "Ich suche eine Stelle als Backend Entwickler mit C# und .NET in M\u00fcnchen");
+
+        Assert.Contains("Backend Entwickler", keywords);
+        Assert.Contains("C#", keywords);
+        Assert.Contains(".NET", keywords);
+    }
+
+    [Fact]
+    public void Exclude_description_yields_keywords_without_negation_words()
+    {
+        var keywords = SearchQueryPlanner.ExcludeKeywordsFromDescription(
+            "No PHP or Salesforce roles, avoid consulting agencies, no on-site only jobs");
+
+        Assert.Contains("PHP", keywords);
+        Assert.Contains("Salesforce", keywords);
+        Assert.Contains("consulting agencies", keywords);
+        Assert.DoesNotContain(keywords, keyword => keyword.StartsWith("no ", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("on-site", keywords);
+        Assert.DoesNotContain("remote", keywords);
+    }
+
+    [Fact]
+    public void Exclude_description_handles_german_negation()
+    {
+        var keywords = SearchQueryPlanner.ExcludeKeywordsFromDescription(
+            "Keine PHP Stellen und keine Salesforce Projekte, ohne Beratung");
+
+        Assert.Contains("PHP", keywords);
+        Assert.Contains("Salesforce", keywords);
+        Assert.Contains("Beratung", keywords);
+    }
+
+    [Fact]
+    public void Exclude_description_is_empty_for_blank_text()
+    {
+        Assert.Empty(SearchQueryPlanner.ExcludeKeywordsFromDescription("   "));
+        Assert.Empty(SearchQueryPlanner.ExcludeKeywordsFromDescription(null));
+    }
+
+    [Fact]
+    public void Intent_keywords_merge_the_keywords_and_the_description()
+    {
+        var keywords = SearchQueryPlanner.IntentKeywords(
+            goal: "",
+            terms: ["C#", ".NET"],
+            roles: ["Developer"],
+            description: "Backend developer with Docker");
+
+        Assert.Equal("C#", keywords[0]);
+        Assert.Contains(".NET", keywords);
+        Assert.Contains("Backend developer", keywords);
+        Assert.Contains("Docker", keywords);
+    }
+
+    [Fact]
+    public void Intent_keywords_fall_back_to_the_profile_roles_when_both_boxes_are_empty()
+    {
+        var keywords = SearchQueryPlanner.IntentKeywords("Find C# roles", [], ["C# Developer"], "");
+
+        Assert.Equal(["C# Developer"], keywords);
     }
 }

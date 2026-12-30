@@ -5,9 +5,6 @@ services:
     build:
       context: ../src
       dockerfile: AgentJob.Api/Dockerfile
-      args:
-        APT_MIRROR: ${APT_MIRROR:-archive.ubuntu.com}
-        APT_SECURITY_MIRROR: ${APT_SECURITY_MIRROR:-security.ubuntu.com}
     environment:
       ASPNETCORE_URLS: http://+:5229
       ASPNETCORE_ENVIRONMENT: Production
@@ -18,7 +15,6 @@ services:
       - "5229:5229"
     volumes:
       - autojob-data:/app/App_Data
-    shm_size: "1gb"
     restart: unless-stopped
 
   web:

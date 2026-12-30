@@ -1,5 +1,5 @@
 import { FEED_STAGE_TABS } from '../applicationState';
-import { formatPosted, scoreTier, sourceLabel, statusLabel } from '../format';
+import { applicantsLabel, postedAgo, scoreTier, sourceLabel, statusLabel, workplaceLabel } from '../format';
 import { SearchIcon, StarIcon } from '../icons';
 import type { ListingCounts, ListingFilters, ListingPage, ListingSummary } from '../types';
 import ListingAvatar from './ListingAvatar';
@@ -135,6 +135,9 @@ export default function ListingFeed({
 
         {page?.items.map((item) => {
           const tier = scoreTier(item.score, item.excluded, minScore);
+          const posted = postedAgo(item.postedDate, item.postedText);
+          const applicants = applicantsLabel(item.applicantsText, item.applicantsCount);
+          const workplace = workplaceLabel(item.isRemote, item.workFromHomeType);
           return (
             <div
               className={`listing-row ${selectedId === item.id ? 'is-selected' : ''}`}
@@ -162,9 +165,19 @@ export default function ListingFeed({
                     {item.location ? ` — ${item.location}` : ''}
                   </span>
                   <span className="listing-meta">
-                    <span>{sourceLabel(item.source)}</span>
-                    <span>{formatPosted(item.postedDate)}</span>
+                    {posted && <span>{posted}</span>}
+                    {applicants && <span>{applicants}</span>}
                     {item.isRemote && <span className="tag remote">Remote</span>}
+                    {!item.isRemote && workplace && <span className="tag workplace">{workplace}</span>}
+                    {(item.listingType === 'promoted' || item.listingType === 'sponsored') && (
+                      <span className="tag promoted">Promoted</span>
+                    )}
+                    {item.easyApply && (
+                      <span className="tag easy-apply" title="You apply on the job board itself">
+                        Easy apply
+                      </span>
+                    )}
+                    <span>{sourceLabel(item.source)}</span>
                     {item.liveness === 'expired' && (
                       <span className="tag liveness-expired" title={item.livenessReason ?? 'Posting looks expired'}>
                         Expired

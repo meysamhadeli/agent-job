@@ -41,7 +41,7 @@
             return;
           }
           if (!response) {
-            reject(new Error('No response from AgentJob extension worker.'));
+            reject(new Error('No response from agent-job extension worker.'));
             return;
           }
           if (!response.ok) {
@@ -319,7 +319,7 @@
         .note.ok { color: #7ee2a8; }
       </style>
       <div class="dock">
-        <span class="brand">AgentJob</span>
+        <span class="brand">agent-job</span>
         <button type="button" data-status="applied" title="Mark this job as applied">✓ Applied</button>
         <button type="button" data-status="rejected" class="reject" title="Mark this job as rejected">✕ Rejected</button>
         <span class="note" hidden></span>
@@ -354,7 +354,7 @@
       note.textContent = `${data?.message || (found ? 'Saved.' : 'No tracked listing matches this page.')}${name ? ` ${name}` : ''}`;
     } catch (error) {
       note.className = 'note err';
-      note.textContent = error?.message || 'Could not reach the AgentJob API.';
+      note.textContent = error?.message || 'Could not reach the agent-job API.';
     } finally {
       statusDockBusy = false;
       for (const button of host.shadowRoot.querySelectorAll('button')) button.disabled = false;

@@ -20,7 +20,7 @@ async function request(path, options = {}) {
       signal: AbortSignal.timeout(options.timeout || 30000),
     });
   } catch (error) {
-    throw new Error(`Cannot reach AgentJob at ${base} (${error?.message || 'network error'}). Start the AgentJob API first.`);
+    throw new Error(`Cannot reach agent-job at ${base} (${error?.message || 'network error'}). Start the agent-job API first.`);
   }
   if (response.status === 204) return null;
   const text = await response.text();

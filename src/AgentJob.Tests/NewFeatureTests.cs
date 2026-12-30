@@ -7,6 +7,7 @@ using AgentJob.Api.Features.Contacts;
 using AgentJob.Api.Features.Profiles;
 using AgentJob.Api.Features.Settings;
 using AgentJob.Api.Features.Common;
+using AgentJob.Api.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
@@ -274,5 +275,58 @@ public class NewFeatureTests : IAsyncLifetime
         await Assert.ThrowsAsync<ValidationProblemException>(() => service.UpdateAsync(new UpdateAppSettingsRequest(
             null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
             "{not json", null)));
+    }
+
+    [Fact]
+    public async Task Crawler_settings_round_trip_and_drive_the_live_options()
+    {
+        var store = new CrawlerSettingsStore(new CrawlerOptions());
+        var service = new SettingsService(Factory(), store);
+        var defaults = await service.GetAsync();
+        Assert.Equal(50, defaults.Crawler.LinkedInResultsPerRequest);
+        Assert.Equal(7000, defaults.Crawler.LinkedInSearchPageDelayMilliseconds);
+        Assert.Equal(2, defaults.Crawler.RateLimitRetryCount);
+        Assert.Equal(30, defaults.Crawler.RateLimitRetryDelaySeconds);
+        Assert.Equal(2, defaults.CrawlerDefaults.RateLimitRetryCount);
+
+        // Out-of-range numbers are clamped and list entries cleaned before they reach the crawler.
+        var wanted = defaults.Crawler with
+        {
+            LinkedInResultsPerRequest = 5,
+            RateLimitRetryCount = 99,
+            RateLimitRetryDelaySeconds = 45,
+            LinkedInSearchPageDelayMilliseconds = 4000,
+        };
+        var updated = await service.UpdateAsync(new UpdateAppSettingsRequest(
+            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, wanted));
+        Assert.Equal(10, updated.Crawler.LinkedInResultsPerRequest);
+        Assert.Equal(10, updated.Crawler.RateLimitRetryCount);
+        Assert.Equal(45, updated.Crawler.RateLimitRetryDelaySeconds);
+        Assert.Equal(4000, updated.Crawler.LinkedInSearchPageDelayMilliseconds);
+
+        // The scan pipeline reads IOptions<CrawlerOptions>, which follows the saved row.
+        Assert.Equal(45, store.Current.RateLimitRetryDelaySeconds);
+        Assert.Equal(4000, store.Current.LinkedInSearchPageDelayMilliseconds);
+        Assert.Equal(10, store.Current.RateLimitRetryCount);
+        Assert.Equal(2, (await service.GetAsync()).CrawlerDefaults.RateLimitRetryCount);
+
+        // Proxies live in the general settings' Proxy tab, cleaned and applied live.
+        var proxied = await service.UpdateAsync(new UpdateAppSettingsRequest(
+            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+            null, true, [" http://proxy.example:8080 ", " "]));
+        Assert.True(proxied.ProxyEnabled);
+        Assert.Equal(["http://proxy.example:8080"], proxied.Proxies);
+        Assert.Equal(["http://proxy.example:8080"], store.Current.Proxies);
+
+        // A second service (a restart) picks the saved rows back up.
+        var restarted = new CrawlerSettingsStore(new CrawlerOptions());
+        await using var db = await Factory().CreateDbContextAsync();
+        restarted.Apply(await SettingsService.ReadCrawlerSettingsAsync(db));
+        var proxy = await SettingsService.ReadProxySettingsAsync(db);
+        restarted.ApplyProxies(proxy.Enabled, proxy.Proxies);
+        Assert.Equal(4000, restarted.Current.LinkedInSearchPageDelayMilliseconds);
+        Assert.Equal(45, restarted.Current.RateLimitRetryDelaySeconds);
+        Assert.True(proxy.Enabled);
+        Assert.Equal(["http://proxy.example:8080"], restarted.Current.Proxies);
     }
 }

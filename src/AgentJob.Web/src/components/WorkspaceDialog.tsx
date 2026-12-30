@@ -4,19 +4,18 @@ import { errorMessage } from '../format';
 import {
   BOARDS,
   COUNTRIES,
-  EXTRA_BOARDS,
   HOURS_OPTIONS,
-  JOB_TYPES,
-  RESULTS_OPTIONS,
 } from '../presets';
 import { CloseIcon, TrashIcon } from '../icons';
 import type { CvUploadResult, WorkspaceDetail, WorkspacePayload } from '../types';
 
 interface FormState {
   title: string;
+  /** Kept from the saved workspace for planning; not edited here. */
   goal: string;
   /** Kept from the saved workspace for title scoring; not edited here. */
   roles: string;
+  /** Kept from the saved workspace; resume-text skills are used when empty. */
   skills: string;
   countryCode: string;
   city: string;
@@ -25,6 +24,8 @@ interface FormState {
   minSalary: string;
   currency: string;
   excludeKeywords: string;
+  excludeDescription: string;
+  /** Kept from the saved workspace for scoring; not edited here. */
   hardRules: string;
   notes: string;
   coverLetterLanguage: string;
@@ -34,13 +35,14 @@ interface FormState {
   saveMinScore: string;
   boards: string[];
   terms: string;
+  description: string;
+  /** Pasted resume text: the only resume text AI drafts and scoring read. */
+  resumeText: string;
   resultsPerTerm: string;
   hoursOld: string;
   remoteOnly: boolean;
   easyApplyOnly: boolean;
   jobType: string;
-  fetchDescriptions: boolean;
-  maxDetailsPerRun: string;
 }
 
 const DEFAULT_FORM: FormState = {
@@ -55,6 +57,7 @@ const DEFAULT_FORM: FormState = {
   minSalary: '',
   currency: 'EUR',
   excludeKeywords: '',
+  excludeDescription: '',
   hardRules: '',
   notes: '',
   coverLetterLanguage: '',
@@ -62,15 +65,15 @@ const DEFAULT_FORM: FormState = {
   coverLetterNotes: '',
   minScore: '70',
   saveMinScore: '',
-  boards: ['linkedin'],
+  boards: ['linkedin', 'indeed'],
   terms: '',
-  resultsPerTerm: '50',
+  description: '',
+  resumeText: '',
+  resultsPerTerm: '1000',
   hoursOld: '720',
   remoteOnly: false,
   easyApplyOnly: false,
   jobType: '',
-  fetchDescriptions: true,
-  maxDetailsPerRun: '40',
 };
 
 function toForm(workspace: WorkspaceDetail | null): FormState {
@@ -99,6 +102,7 @@ function toForm(workspace: WorkspaceDetail | null): FormState {
     minSalary: profile.minSalary == null ? '' : String(profile.minSalary),
     currency: profile.currency || country?.currency || 'EUR',
     excludeKeywords: profile.excludeKeywords.join(', '),
+    excludeDescription: profile.excludeDescription ?? '',
     hardRules: profile.hardRules ?? '',
     notes: profile.notes,
     coverLetterLanguage: profile.coverLetterLanguage ?? '',
@@ -108,13 +112,13 @@ function toForm(workspace: WorkspaceDetail | null): FormState {
     saveMinScore: profile.saveMinScore == null ? '' : String(profile.saveMinScore),
     boards: sourceOptions.boards,
     terms: sourceOptions.terms.join(', '),
+    description: sourceOptions.description ?? '',
+    resumeText: workspace.resumeText ?? '',
     resultsPerTerm: String(sourceOptions.resultsPerTerm),
     hoursOld: sourceOptions.hoursOld == null ? '' : String(sourceOptions.hoursOld),
     remoteOnly: sourceOptions.remoteOnly,
     easyApplyOnly: sourceOptions.easyApplyOnly,
     jobType: sourceOptions.jobType,
-    fetchDescriptions: sourceOptions.fetchDescriptions,
-    maxDetailsPerRun: String(sourceOptions.maxDetailsPerRun),
   };
 }
 
@@ -137,14 +141,21 @@ function toNumber(value: string, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+/** Location string built from the unsaved country/city controls, for the preview calls. */
+function draftLocation(form: FormState): string {
+  const countryName = COUNTRIES.find((item) => item.code === form.countryCode)?.name ?? '';
+  const city = form.city.trim();
+  return countryName ? (city ? `${city}, ${countryName}` : countryName) : city;
+}
+
 function toPayload(form: FormState): WorkspacePayload {
   const minSalary = form.minSalary.trim() === '' ? null : toNumber(form.minSalary, 0);
   const rawSaveScore = form.saveMinScore.trim();
   const country = COUNTRIES.find((item) => item.code === form.countryCode);
   const countryName = country?.name ?? '';
   const city = form.city.trim();
-  // One location control feeds JobSpy, scoring and the form-fill country at once.
-  const searchLocation = countryName ? (city ? `${city}, ${countryName}` : countryName) : city;
+  // One location control feeds the crawler, scoring and the form-fill country at once.
+  const searchLocation = draftLocation(form);
   const locations = countryName
     ? (city ? [countryName, city] : [countryName])
     : (city ? [city] : []);
@@ -161,6 +172,7 @@ function toPayload(form: FormState): WorkspacePayload {
       minSalary: minSalary && minSalary > 0 ? minSalary : null,
       currency: form.currency.trim().toUpperCase() || country?.currency || 'EUR',
       excludeKeywords: splitList(form.excludeKeywords),
+      excludeDescription: form.excludeDescription.trim(),
       hardRules: form.hardRules.trim(),
       notes: form.notes.trim(),
       coverLetterLanguage: form.coverLetterLanguage,
@@ -170,19 +182,19 @@ function toPayload(form: FormState): WorkspacePayload {
       saveMinScore: rawSaveScore === '' ? null : Math.max(0, Math.min(100, toNumber(rawSaveScore, 0))),
     },
     sourceOptions: {
-      boards: form.boards.length > 0 ? form.boards : ['linkedin'],
+      boards: form.boards.length > 0 ? form.boards : ['linkedin', 'indeed'],
       terms: splitList(form.terms),
+      description: form.description.trim(),
       location: searchLocation,
-      resultsPerTerm: Math.max(1, Math.min(1000, toNumber(form.resultsPerTerm, 50))),
+      resultsPerTerm: Math.max(1, Math.min(1000, toNumber(form.resultsPerTerm, 1000))),
       hoursOld: form.hoursOld === '' ? null : Math.max(1, toNumber(form.hoursOld, 720)),
 
       remoteOnly: form.remoteOnly,
       easyApplyOnly: form.easyApplyOnly,
       jobType: form.jobType,
       indeedCountry: country?.indeed ?? 'usa',
-      fetchDescriptions: form.fetchDescriptions,
-      maxDetailsPerRun: Math.max(0, Math.min(100, toNumber(form.maxDetailsPerRun, 40))),
     },
+    resumeText: form.resumeText.trim(),
     intervalMinutes: 720,
     scheduleEnabled: false,
   };
@@ -205,6 +217,8 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
   const [uploading, setUploading] = useState(false);
   const [cvName, setCvName] = useState(workspace?.cvFileName ?? null);
   const [cvResult, setCvResult] = useState<CvUploadResult | null>(null);
+  const [drafting, setDrafting] = useState<'' | 'want' | 'exclude'>('');
+  const [draftError, setDraftError] = useState<{ target: 'want' | 'exclude'; message: string } | null>(null);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -222,6 +236,39 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
       const has = current[key].includes(value);
       return { ...current, [key]: has ? current[key].filter((item) => item !== value) : [...current[key], value] };
     });
+
+  /** Fills a description box with a brief the AI wrote from the resume text (the exclusion draft mirrors the wanted job). */
+  async function handleDraftDescription(target: 'want' | 'exclude') {
+    setDrafting(target);
+    setDraftError(null);
+    try {
+      const result = await api.draftDescription(workspace?.id ?? null, {
+        exclude: target === 'exclude',
+        description: target === 'exclude' ? form.excludeDescription.trim() : form.description.trim(),
+        wantDescription: form.description.trim(),
+        location: draftLocation(form),
+        country: form.countryCode,
+        resumeText: form.resumeText.trim(),
+        terms: splitList(form.terms),
+        boards: form.boards,
+        hoursOld: form.hoursOld === '' ? null : toNumber(form.hoursOld, 720),
+        remoteOnly: form.remoteOnly,
+        jobType: form.jobType,
+        excludeKeywords: splitList(form.excludeKeywords),
+        excludeDescription: form.excludeDescription.trim(),
+        seniority: form.seniority,
+        workModes: form.workModes,
+      });
+      if (result.description) {
+        if (target === 'exclude') update('excludeDescription', result.description);
+        else update('description', result.description);
+      }
+    } catch (caught) {
+      setDraftError({ target, message: errorMessage(caught) });
+    } finally {
+      setDrafting('');
+    }
+  }
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -299,7 +346,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
         <header className="dialog-head">
           <div>
             <h2 id="workspace-dialog-title">{mode === 'create' ? 'New workspace' : 'Workspace settings'}</h2>
-            <p>{mode === 'create' ? 'Describe the roles you want and where to look.' : 'Search, matching and CV for this workspace.'}</p>
+            <p>{mode === 'create' ? 'Describe the roles you want and where to look.' : 'Search, matching and resume text for this workspace.'}</p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
             <CloseIcon />
@@ -356,58 +403,78 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                 placeholder="C#, .NET, AI engineering"
               />
               <span className="hint">
-                Comma separated, up to ten. The planner and the AI assistant add local-language and CV-skill variants.
+                Comma separated, up to ten. Each keyword is searched exactly as typed — nothing is added on top.
               </span>
             </div>
-            <details className="more-boards">
-              <summary>Advanced search brief</summary>
-              <div className="field">
-                <label htmlFor="ws-goal">Goal</label>
+            <div className="field">
+              <label htmlFor="ws-description">Describe the job you want</label>
+              <div className="description-box">
                 <textarea
-                  id="ws-goal"
-                  value={form.goal}
-                  onChange={(event) => update('goal', event.target.value)}
-                  placeholder="Find backend roles across Germany posted in the last month."
-                  rows={2}
-                  maxLength={2000}
+                  id="ws-description"
+                  value={form.description}
+                  onChange={(event) => update('description', event.target.value)}
+                  placeholder="Senior .NET backend developer building AI features, hybrid or remote, posted this month"
+                  rows={3}
+                  maxLength={800}
                 />
-                <span className="hint">Used when no search keywords are set.</span>
+                <button
+                  type="button"
+                  className={`ai-inline-btn ${drafting === 'want' ? 'is-busy' : ''}`}
+                  disabled={drafting !== ''}
+                  title="Write this description from your resume text"
+                  aria-label="Write this description from my resume text"
+                  onClick={() => void handleDraftDescription('want')}
+                >
+                  {drafting === 'want' ? '…' : '✦'}
+                </button>
               </div>
-            </details>
+              <span className="hint">
+                Optional. Click ✦ to draft it from your resume text, or type it yourself. A listing is kept when its title
+                or posting text mentions one of the keywords above or a phrase from this text; it also steers the match
+                score. When the keyword box is empty it becomes the search itself.
+              </span>
+              {draftError?.target === 'want' && <p className="field-error" role="alert">{draftError.message}</p>}
+            </div>
           </section>
 
           <section className="form-section">
             <h3>What fits</h3>
-            <div className="field">
-              <label htmlFor="ws-skills">Skills</label>
-              <input
-                id="ws-skills"
-                value={form.skills}
-                onChange={(event) => update('skills', event.target.value)}
-                placeholder="C#, .NET, ASP.NET Core, SQL"
-              />
-              <span className="hint">Found in the listing title and description; CV skills count too.</span>
-            </div>
-            <div className="field">
-              <span className="label-text">Work modes</span>
-              <div className="chip-row">
-                {[
-                  { id: 'remote', label: 'Remote' },
-                  { id: 'hybrid', label: 'Hybrid' },
-                  { id: 'onsite', label: 'On-site' },
-                ].map((mode) => (
-                  <label key={mode.id} className={`check-chip ${form.workModes.includes(mode.id) ? 'is-on' : ''}`}>
+            <div className="field-grid">
+              <div className="field">
+                <span className="label-text">Work modes</span>
+                <div className="chip-row">
+                  {[
+                    { id: 'remote', label: 'Remote' },
+                    { id: 'hybrid', label: 'Hybrid' },
+                    { id: 'onsite', label: 'On-site' },
+                  ].map((mode) => (
+                    <label key={mode.id} className={`check-chip ${form.workModes.includes(mode.id) ? 'is-on' : ''}`}>
+                      <input
+                        type="checkbox"
+                        checked={form.workModes.includes(mode.id)}
+                        onChange={() => toggleListValue('workModes', mode.id)}
+                      />
+                      {mode.label}
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <div className="field">
+                <span className="label-text">Easy apply</span>
+                <div className="chip-row">
+                  <label className={`check-chip ${form.easyApplyOnly ? 'is-on' : ''}`}>
                     <input
+                      id="ws-easy-apply"
                       type="checkbox"
-                      checked={form.workModes.includes(mode.id)}
-                      onChange={() => toggleListValue('workModes', mode.id)}
+                      checked={form.easyApplyOnly}
+                      onChange={(event) => update('easyApplyOnly', event.target.checked)}
                     />
-                    {mode.label}
+                    Easy apply only
                   </label>
-                ))}
+                </div>
               </div>
             </div>
-            <div className="field-grid">
+            <div className="field-grid three">
               <div className="field">
                 <label htmlFor="ws-minscore">Strong match from score</label>
                 <input
@@ -433,10 +500,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                 />
                 <span className="hint">Optional. In the currency of the selected country.</span>
               </div>
-            </div>
-            <details className="more-boards">
-              <summary>Advanced matching</summary>
-              <div className="field compact">
+              <div className="field">
                 <label htmlFor="ws-seniority">Seniority</label>
                 <select id="ws-seniority" value={form.seniority} onChange={(event) => update('seniority', event.target.value)}>
                   <option value="">Any</option>
@@ -447,6 +511,9 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   <option value="lead">Lead</option>
                 </select>
               </div>
+            </div>
+            <details className="more-boards">
+              <summary>Advanced matching</summary>
               <div className="field">
                 <label htmlFor="ws-exclude">Exclude keywords</label>
                 <input
@@ -458,20 +525,33 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                 <span className="hint">Listings containing any of these are dropped.</span>
               </div>
               <div className="field">
-                <label htmlFor="ws-hardrules">Elimination rules</label>
-                <textarea
-                  id="ws-hardrules"
-                  value={form.hardRules}
-                  onChange={(event) => update('hardRules', event.target.value)}
-                  placeholder={'Hold if not stated: The role is in Germany or remote [germany, deutschland, remote]\nReject if not stated: Salary is at least 70000 EUR [70000, 70k]'}
-                  rows={4}
-                  className="rules-input"
-                />
+                <label htmlFor="ws-exclude-description">Describe what you don't want</label>
+                <div className="description-box">
+                  <textarea
+                    id="ws-exclude-description"
+                    value={form.excludeDescription}
+                    onChange={(event) => update('excludeDescription', event.target.value)}
+                    placeholder="No PHP or Salesforce roles, no consulting agencies, no on-site only jobs"
+                    rows={3}
+                    maxLength={800}
+                  />
+                  <button
+                    type="button"
+                    className={`ai-inline-btn ${drafting === 'exclude' ? 'is-busy' : ''}`}
+                    disabled={drafting !== ''}
+                    title="Write this description from your resume text and the job you want"
+                    aria-label="Write this description from my resume text"
+                    onClick={() => void handleDraftDescription('exclude')}
+                  >
+                    {drafting === 'exclude' ? '…' : '✦'}
+                  </button>
+                </div>
                 <span className="hint">
-                  One rule per line, up to 12. Start with “Accept if not stated”, “Reject if not stated” or
-                  “Hold if not stated”. Add checkable keywords in [brackets] or “quotes”; otherwise numbers,
-                  capitalized words and common requirement words are used.
+                  Optional. Click ✦ to draft it from your resume text, or type it yourself. agent-job pulls keywords out
+                  of this text and the AI adds matching ones; they drop listings on their own and together with the
+                  exclude keywords above.
                 </span>
+                {draftError?.target === 'exclude' && <p className="field-error" role="alert">{draftError.message}</p>}
               </div>
             </details>
           </section>
@@ -492,21 +572,6 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   </label>
                 ))}
               </div>
-              <details className="more-boards">
-                <summary>More boards</summary>
-                <div className="chip-row">
-                  {EXTRA_BOARDS.map((board) => (
-                    <label key={board.id} className={`check-chip ${form.boards.includes(board.id) ? 'is-on' : ''}`}>
-                      <input
-                        type="checkbox"
-                        checked={form.boards.includes(board.id)}
-                        onChange={() => toggleListValue('boards', board.id)}
-                      />
-                      {board.label}
-                    </label>
-                  ))}
-                </div>
-              </details>
             </div>
             <div className="field-grid">
               <div className="field">
@@ -517,69 +582,56 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   ))}
                 </select>
               </div>
-            </div>
-            <details className="more-boards">
-              <summary>Advanced search options</summary>
-              <div className="field-grid three">
-                <div className="field">
-                  <label htmlFor="ws-results">Results per term</label>
-                  <select id="ws-results" value={form.resultsPerTerm} onChange={(event) => update('resultsPerTerm', event.target.value)}>
-                    {[...new Set([...RESULTS_OPTIONS, form.resultsPerTerm])]
-                      .sort((a, b) => Number(a) - Number(b))
-                      .map((value) => (
-                        <option key={value} value={value}>{value}</option>
-                      ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor="ws-jobtype">Job type</label>
-                  <select id="ws-jobtype" value={form.jobType} onChange={(event) => update('jobType', event.target.value)}>
-                    {JOB_TYPES.map((option) => (
-                      <option key={option.value} value={option.value}>{option.label}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="chip-row">
-                <label className={`check-chip ${form.remoteOnly ? 'is-on' : ''}`}>
-                  <input type="checkbox" checked={form.remoteOnly} onChange={(event) => update('remoteOnly', event.target.checked)} />
-                  Remote only
-                </label>
-                <label className={`check-chip ${form.easyApplyOnly ? 'is-on' : ''}`}>
-                  <input type="checkbox" checked={form.easyApplyOnly} onChange={(event) => update('easyApplyOnly', event.target.checked)} />
-                  Easy apply only
-                </label>
-                <label className={`check-chip ${form.fetchDescriptions ? 'is-on' : ''}`}>
-                  <input
-                    type="checkbox"
-                    checked={form.fetchDescriptions}
-                    onChange={(event) => update('fetchDescriptions', event.target.checked)}
-                  />
-                  Read full descriptions
-                </label>
-              </div>
-              <div className="field compact">
-                <label htmlFor="ws-maxdetails">Full details per scan</label>
+              <div className="field">
+                <label htmlFor="ws-results-per-term">Results per term</label>
                 <input
-                  id="ws-maxdetails"
+                  id="ws-results-per-term"
                   type="number"
-                  min={0}
-                  max={100}
-                  value={form.maxDetailsPerRun}
-                  onChange={(event) => update('maxDetailsPerRun', event.target.value)}
+                  min={1}
+                  max={1000}
+                  value={form.resultsPerTerm}
+                  onChange={(event) => update('resultsPerTerm', event.target.value)}
                 />
+                <span className="hint">
+                  How many jobs the scan collects per keyword per board (1–1000). Boards cap a single search at about
+                  1000 results.
+                </span>
               </div>
-            </details>
+            </div>
+          </section>
+
+          <section className="form-section">
+            <h3>Resume text</h3>
+            <div className="field">
+              <label htmlFor="ws-resume-text">Resume text for AI & scoring</label>
+              <textarea
+                id="ws-resume-text"
+                value={form.resumeText}
+                onChange={(event) => update('resumeText', event.target.value)}
+                placeholder="Paste your resume text here (experience, skills, projects)"
+                rows={8}
+                maxLength={40000}
+              />
+              <span className="hint">
+                Paste your resume as plain text. Only this text is read by the AI (search terms, descriptions, letters,
+                answers) and by scoring. The uploaded CV file stays private and is only attached automatically to
+                application forms — it is never sent to an AI.
+              </span>
+            </div>
           </section>
 
           {mode === 'edit' && workspace && (
             <>
               <section className="form-section">
-                <h3>CV & resume</h3>
+                <h3>CV file</h3>
                 <p className="section-note">
                   {cvName
                     ? `${cvName} is on file (${workspace.cvTextLength.toLocaleString()} characters extracted).`
-                    : 'No CV uploaded yet. PDF, DOCX, TXT, and Markdown are supported.'}
+                    : 'No CV file uploaded yet. PDF, DOCX, TXT, and Markdown are supported.'}
+                </p>
+                <p className="section-note">
+                  The uploaded file is only attached to job application forms. Its text is never sent to an AI —
+                  paste your resume text above for that.
                 </p>
                 <label className="file-picker">
                   <input

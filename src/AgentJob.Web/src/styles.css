@@ -448,6 +448,31 @@ h3 {
   box-shadow: 0 2px 8px rgba(27, 49, 179, 0.28);
 }
 
+.topbar-actions .scan-btn.is-scanning {
+  cursor: default;
+  opacity: 1;
+  background: var(--cobalt-wash);
+  border: 1px solid #c3cdf8;
+  color: var(--cobalt-deep);
+  box-shadow: none;
+}
+
+.scan-btn.is-scanning svg {
+  animation: scan-btn-sweep 2.2s linear infinite;
+}
+
+@keyframes scan-btn-sweep {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-btn.is-scanning svg {
+    animation: none;
+  }
+}
+
 .desk-sub {
   display: flex;
   flex-wrap: wrap;
@@ -602,39 +627,19 @@ h3 {
   }
 }
 
-.scan-ribbon-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+.scan-ribbon-label {
+  flex: 1 1 auto;
   min-width: 0;
-}
-
-.scan-ribbon-copy strong {
+  overflow: hidden;
   font-size: 13px;
   font-weight: 650;
-}
-
-.scan-ribbon-copy span {
-  font-size: 12px;
-  color: #aab6cc;
-}
-
-.scan-ribbon-actions {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.scan-meta {
-  font-size: 12px;
-  color: #aab6cc;
-  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .scan-stop {
   flex: 0 0 auto;
+  margin-left: auto;
   padding: 4px 12px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.28);
@@ -656,65 +661,361 @@ h3 {
   cursor: default;
 }
 
-.run-notice {
+/* ---------- Notification bell and panel ---------- */
+
+.notif {
   position: relative;
-  margin: 0 24px 10px;
-  border: 1px solid #ecd3a8;
-  border-radius: var(--radius);
-  background: var(--amber-wash);
-  color: #5b3a07;
-  font-size: 12.5px;
+  flex: 0 0 auto;
 }
 
-.run-notice.is-failed {
-  border-color: #efc6bf;
-  background: var(--brick-wash);
-  color: #7a2418;
-}
-
-.run-notice-close {
-  position: absolute;
-  top: 5px;
-  right: 7px;
+.notif-bell {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--sheet);
+  color: var(--ink-2);
+  box-shadow: 0 1px 2px rgba(15, 23, 37, 0.04);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.notif-bell:hover,
+.notif-bell.is-open {
+  background: #f3f6fb;
+  color: var(--ink);
+}
+
+.notif-badge {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 2px solid var(--fog);
+  border-radius: 999px;
+  background: var(--brick);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.notif-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 70;
+  width: min(420px, calc(100vw - 48px));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--sheet);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+
+.notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 8px 9px 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.notif-head strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.notif-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: inherit;
+  color: var(--ink-3);
   cursor: pointer;
-  opacity: 0.7;
 }
 
-.run-notice-close:hover,
-.run-notice-close:focus-visible {
-  opacity: 1;
-  background: rgba(91, 58, 7, 0.1);
+.notif-close:hover,
+.notif-close:focus-visible {
+  background: var(--fog);
+  color: var(--ink);
 }
 
-.run-notice.is-failed .run-notice-close:hover,
-.run-notice.is-failed .run-notice-close:focus-visible {
-  background: rgba(122, 36, 24, 0.1);
+/* One scrollable feed like LinkedIn: every run is a card with its header and the board rows of
+   that scan underneath, newest first, so nothing is lost and the list never pushes the desk. */
+.notif-list {
+  max-height: min(70vh, 480px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
-.run-notice-main {
+.notif-run + .notif-run {
+  border-top: 1px solid var(--line);
+}
+
+.notif-run-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 14px;
-  padding: 9px 42px 9px 14px;
+  gap: 3px 8px;
+  padding: 9px 14px;
+  background: var(--fog);
 }
 
-.run-notice-title {
+.notif-run.is-live .notif-run-head {
+  background: #13213c;
+  color: var(--rail-ink);
+}
+
+.notif-run-head strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
   font-weight: 700;
+  color: var(--ink);
 }
 
-.run-notice .link-btn {
-  color: inherit;
+.notif-run.is-live .notif-run-head strong {
+  color: var(--rail-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notif-run.is-partial .notif-run-head strong {
+  color: var(--amber);
+}
+
+.notif-run.is-failed .notif-run-head strong {
+  color: var(--brick);
+}
+
+.notif-run-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pine);
+}
+
+.notif-run.is-partial .notif-run-dot {
+  background: var(--amber);
+}
+
+.notif-run.is-failed .notif-run-dot {
+  background: var(--brick);
+}
+
+.notif-run.is-cancelled .notif-run-dot {
+  background: var(--ink-3);
+}
+
+.notif-run-time {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.notif-run-meta {
+  flex: 1 1 100%;
+  font-size: 12px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.notif-run.is-live .notif-run-meta {
+  color: #aab6cc;
+}
+
+.notif-list .scan-rows {
+  max-height: none;
+  overflow: visible;
+}
+
+.notif-empty {
+  margin: 0;
+  padding: 22px 14px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+/* Per-batch scan report: one divider row per board batch. The dot carries the tone (green when
+   the batch came back, red for a 429 pause or a failure, amber for a warning, grey for a note). */
+
+.scan-rows {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.scan-row {
+  --row-accent: var(--ink-3);
+  --row-text: var(--ink-2);
+  --row-wash: var(--fog);
+}
+
+.scan-row + .scan-row {
+  border-top: 1px solid var(--line-soft);
+}
+
+.scan-row.is-success {
+  --row-accent: var(--pine);
+  --row-wash: var(--pine-wash);
+}
+
+.scan-row.is-error {
+  --row-accent: var(--brick);
+  --row-wash: var(--brick-wash);
+}
+
+.scan-row.is-warning {
+  --row-accent: var(--amber);
+  --row-wash: var(--amber-wash);
+}
+
+.scan-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 8px 14px 8px 17px;
+}
+
+.scan-row-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--row-accent);
+}
+
+.scan-row-dot.is-pulse {
+  animation: scan-row-pulse 1.6s ease-out infinite;
+}
+
+@keyframes scan-row-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(178, 58, 42, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(178, 58, 42, 0);
+  }
+}
+
+.scan-row-copy {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 7px;
+}
+
+.scan-row-copy strong {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--row-accent);
+}
+
+.scan-row.is-info .scan-row-copy strong {
+  color: var(--ink);
+}
+
+.scan-row-copy span {
+  font-size: 12.5px;
+  color: var(--row-text);
+}
+
+.scan-row-kept {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.scan-row-kept i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--row-accent);
+}
+
+.scan-row-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--row-wash);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.scan-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.scan-row-btn {
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--sheet);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.scan-row-btn:hover:not(:disabled) {
+  background: var(--row-wash);
+}
+
+.scan-row-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.scan-row-track {
+  height: 2px;
+  background: var(--row-wash);
+}
+
+.scan-row-track i {
+  display: block;
+  height: 100%;
+  background: var(--row-accent);
+  transition: width 1s linear;
 }
 
 .issue-list {
@@ -1065,23 +1366,6 @@ h3 {
   opacity: 0.55;
 }
 
-.batch-panel {
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: #fff;
-}
-
-.batch-panel.batch-running {
-  border-color: #b9c7f5;
-  box-shadow: 0 0 0 3px rgba(41, 71, 224, 0.08);
-}
-
-.batch-panel.batch-paused {
-  border-color: #e2cf9f;
-  background: #fffdf6;
-}
-
 .batch-head {
   display: flex;
   flex-wrap: wrap;
@@ -1224,7 +1508,7 @@ h3 {
 .listing-avatar img {
   width: 100%;
   height: 100%;
-  padding: 4px;
+  padding: 0;
   background: #fff;
   object-fit: contain;
 }
@@ -1238,7 +1522,7 @@ h3 {
 }
 
 .listing-avatar-lg img {
-  padding: 5px;
+  padding: 0;
 }
 
 .listing-avatar.tone-pine {
@@ -2072,6 +2356,12 @@ h3 {
   font-size: 12.5px;
 }
 
+.reader-note {
+  margin: 10px 0 0;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
 .fact-grid {
   display: flex;
   flex-direction: column;
@@ -2280,8 +2570,64 @@ h3 {
 }
 
 .job-description {
-  font-size: 13.5px;
-  line-height: 1.7;
+  font-size: 14px;
+  line-height: 1.65;
+  white-space: normal;
+}
+
+.job-description p {
+  margin: 0 0 12px;
+}
+
+.job-description h4,
+.job-description-heading {
+  margin: 18px 0 8px;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.job-description p:first-child + h4,
+.job-description-heading:first-child {
+  margin-top: 4px;
+}
+
+.job-description ul,
+.job-description ol {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  list-style: disc;
+}
+
+.job-description ol {
+  list-style: decimal;
+}
+
+.job-description li {
+  margin: 0 0 6px;
+  padding-left: 2px;
+}
+
+.job-description li::marker {
+  color: var(--ink-3);
+}
+
+.job-description li:last-child {
+  margin-bottom: 0;
+}
+
+.job-description strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.job-description a {
+  color: var(--cobalt);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .job-extras {
@@ -2398,6 +2744,158 @@ h3 {
   margin: 16px 0 0;
   color: var(--ink-3);
   font-size: 11.5px;
+}
+
+/* ---------- LinkedIn-style top card ---------- */
+
+.li-topcard {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.li-topcard-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.li-topcard-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.li-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 750;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.li-org {
+  margin: 6px 0 0;
+  color: var(--ink-2);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.li-org a {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.li-org a:hover {
+  color: var(--cobalt);
+  text-decoration: underline;
+}
+
+.li-location {
+  margin: 2px 0 0;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+.li-posted {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.li-posted span + span::before {
+  content: '·';
+  margin-right: 8px;
+  color: var(--ink-3);
+}
+
+.li-channel {
+  margin: 4px 0 0;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.li-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.li-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.btn.li-apply {
+  padding: 8px 22px;
+  border-radius: 999px;
+}
+
+.li-criteria {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.li-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.li-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--sheet);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.li-chip svg {
+  color: var(--pine);
+}
+
+.li-criteria-grid {
+  margin: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.tag.workplace {
+  background: var(--cobalt-wash);
+  color: var(--cobalt);
+}
+
+.tag.promoted {
+  background: var(--amber-wash);
+  color: var(--amber);
+}
+
+.tag.easy-apply {
+  background: var(--cobalt-wash);
+  color: var(--cobalt);
+}
+
+.field-error {
+  margin: 0;
+  color: var(--brick);
+  font-size: 12px;
 }
 
 /* ---------- Welcome ---------- */
@@ -2661,6 +3159,17 @@ h3 {
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+/* One height and one arrow for every select, so a row of fields lines up exactly. */
+.field select {
+  height: 36px;
+  padding: 0 30px 0 10px;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%236b7788' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  cursor: pointer;
+}
+
 .field textarea {
   resize: vertical;
 }
@@ -2670,6 +3179,49 @@ h3 {
 .field textarea:focus {
   border-color: var(--cobalt);
   box-shadow: 0 0 0 3px rgba(41, 71, 224, 0.12);
+}
+
+/* Textarea with an AI draft icon sitting inside the box. */
+.description-box {
+  position: relative;
+}
+
+.description-box textarea {
+  padding-right: 44px;
+}
+
+.ai-inline-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid #cdd7f7;
+  border-radius: 999px;
+  background: var(--cobalt-wash);
+  color: var(--cobalt-deep);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.ai-inline-btn:hover:not(:disabled) {
+  border-color: #b9c4f8;
+  background: #e3e9ff;
+}
+
+.ai-inline-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ai-inline-btn.is-busy {
+  opacity: 0.8;
 }
 
 .hint {
@@ -2737,6 +3289,29 @@ h3 {
 
 .more-boards[open] summary {
   margin-bottom: 8px;
+}
+
+.more-boards[open] .field + .field {
+  margin-top: 10px;
+}
+
+/* Content of a collapsible block (e.g. the workspace extra options) keeps the form spacing. */
+.details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* The mixed input/textarea row keeps the select height, so both boxes look the same. */
+.details-body .field-grid > .field > input,
+.details-body .field-grid > .field > textarea {
+  height: 36px;
+  resize: none;
+}
+
+/* Fields inside a grid sit on one row: the stacked-field spacing above must not shift them. */
+.more-boards[open] .field-grid .field + .field {
+  margin-top: 0;
 }
 
 .file-picker {
@@ -2989,14 +3564,17 @@ h3 {
   }
 
   .scan-ribbon,
-  .run-notice,
   .error-banner {
     margin-right: 14px;
     margin-left: 14px;
   }
 
-  .scan-meta {
-    display: none;
+  .notif-panel {
+    position: fixed;
+    top: 64px;
+    right: 14px;
+    left: 14px;
+    width: auto;
   }
 
   .workspace-body {

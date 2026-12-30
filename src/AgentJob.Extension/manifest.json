@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AgentJob Autofill",
-  "version": "1.0.8",
-  "description": "Fills job application forms from your AgentJob candidate profile. Runs in your own browser, never submits forms, never stores passwords.",
+  "name": "agent-job Autofill",
+  "version": "1.0.9",
+  "description": "Fills job application forms from your agent-job candidate profile. Runs in your own browser, never submits forms, never stores passwords.",
   "permissions": ["storage", "activeTab"],
   "host_permissions": [
     "http://localhost:5229/*",
@@ -15,7 +15,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "AgentJob Autofill"
+    "default_title": "agent-job Autofill"
   },
   "content_scripts": [
     {

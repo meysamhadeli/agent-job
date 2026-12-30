@@ -15,7 +15,7 @@ using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Settings;
 using AgentJob.Api.Features.System;
 using AgentJob.Api.Features.Workspaces;
-using AgentJob.Api.JobSpy;
+using AgentJob.Api.Crawler;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -41,7 +41,14 @@ public static class ApiEndpoints
         workspaces.MapPost("/{id:guid}/liveness", CheckWorkspaceLivenessAsync);
         workspaces.MapPost("/{id:guid}/scan", StartScanAsync);
         workspaces.MapPost("/{id:guid}/scan/cancel", CancelScanAsync);
+        workspaces.MapPost("/{id:guid}/scan/retry", RetryScanNowAsync);
+        workspaces.MapPost("/{id:guid}/scan/skip", SkipScanBoardAsync);
+        workspaces.MapPost("/{id:guid}/suggest-terms", SuggestSearchTermsAsync);
+        workspaces.MapPost("/suggest-terms", SuggestSearchTermsDraftAsync);
+        workspaces.MapPost("/{id:guid}/draft-description", DraftDescriptionAsync);
+        workspaces.MapPost("/draft-description", DraftDescriptionDraftAsync);
         workspaces.MapPost("/{id:guid}/logos/refresh", RefreshLogosAsync);
+        workspaces.MapPost("/{id:guid}/descriptions/heal", HealDescriptionsAsync);
         workspaces.MapGet("/{id:guid}/runs", ListRunsAsync);
         workspaces.MapGet("/{id:guid}/listings", ListListingsAsync);
         workspaces.MapGet("/{id:guid}/export", ExportAsync);
@@ -58,6 +65,8 @@ public static class ApiEndpoints
         listings.MapPost("/{id:guid}/cover-letter/ai", GenerateAiCoverLetterAsync);
         listings.MapGet("/{id:guid}/cover-letter.pdf", CoverLetterPdfAsync);
         listings.MapPost("/{id:guid}/liveness", CheckListingLivenessAsync);
+        listings.MapPost("/{id:guid}/refresh", RefreshListingDetailsAsync);
+        listings.MapPost("/{id:guid}/apply-url", ResolveListingApplyUrlAsync);
         listings.MapPost("/{id:guid}/ai-evaluate", EvaluateListingAiAsync);
         listings.MapPost("/{id:guid}/apply", StartApplicationAsync);
         listings.MapPost("/{id:guid}/contacts/find", FindContactsAsync);
@@ -134,7 +143,7 @@ public static class ApiEndpoints
         Results.Ok(await service.MarkAppliedByUrlAsync(request.Url, request.Status, cancellationToken));
 
     private static async Task<IResult> HealthAsync(
-        IJobSpySearchProvider provider,
+        ICrawlerSearchProvider provider,
         SettingsService settings,
         ILogger<Program> logger,
         CancellationToken cancellationToken)
@@ -146,13 +155,13 @@ public static class ApiEndpoints
         try
         {
             var info = await provider.PingAsync(timeout.Token);
-            return Results.Ok(new { status = "ok", jobspy = new { ok = true, name = info.Name, version = info.Version, error = (string?)null }, ai });
+            return Results.Ok(new { status = "ok", crawler = new { ok = true, name = info.Name, version = info.Version, error = (string?)null }, ai });
         }
-        catch (Exception error) when (error is JobSpyException or OperationCanceledException)
+        catch (Exception error) when (error is CrawlerException or OperationCanceledException)
         {
-            if (error is not JobSpyException) logger.LogInformation("JobSpy health check timed out");
-            var message = error is OperationCanceledException ? "The JobSpy MCP server did not answer in time." : error.Message;
-            return Results.Ok(new { status = "degraded", jobspy = new { ok = false, name = "jobspy", version = (string?)null, error = message }, ai });
+            if (error is not CrawlerException) logger.LogInformation("Crawler health check timed out");
+            var message = error is OperationCanceledException ? "The crawler did not answer in time." : error.Message;
+            return Results.Ok(new { status = "degraded", crawler = new { ok = false, name = "crawler", version = (string?)null, error = message }, ai });
         }
     }
 
@@ -215,8 +224,53 @@ public static class ApiEndpoints
         return Results.NoContent();
     }
 
+    private static IResult RetryScanNowAsync(Guid id, ScanService service)
+    {
+        if (!service.RetryNow(id)) throw new NotFoundException("The scan is not waiting for a retry.");
+        return Results.NoContent();
+    }
+
+    private static IResult SkipScanBoardAsync(Guid id, ScanBoardRequest request, ScanService service)
+    {
+        if (string.IsNullOrWhiteSpace(request.Board)) throw new ValidationProblemException("Say which board to skip.");
+        if (!service.SkipBoard(id, request.Board)) throw new NotFoundException("No scan is running for this workspace.");
+        return Results.NoContent();
+    }
+
     private static async Task<IResult> RefreshLogosAsync(Guid id, CompanyLogoService logos, CancellationToken cancellationToken) =>
         Results.Ok(new RefreshLogosResponseDto(await logos.RefreshWorkspaceAsync(id, cancellationToken)));
+
+    private static async Task<IResult> HealDescriptionsAsync(
+        Guid id,
+        DescriptionHealService service,
+        CancellationToken cancellationToken) =>
+        Results.Ok(new RefreshLogosResponseDto(await service.HealWorkspaceAsync(id, cancellationToken: cancellationToken)));
+
+    private static async Task<IResult> SuggestSearchTermsAsync(
+        Guid id,
+        SuggestSearchTermsRequest request,
+        ScanService service,
+        CancellationToken cancellationToken) =>
+        Results.Ok(await service.PreviewSearchTermsAsync(id, request, cancellationToken));
+
+    private static async Task<IResult> SuggestSearchTermsDraftAsync(
+        SuggestSearchTermsRequest request,
+        ScanService service,
+        CancellationToken cancellationToken) =>
+        Results.Ok(await service.PreviewSearchTermsAsync(null, request, cancellationToken));
+
+    private static async Task<IResult> DraftDescriptionAsync(
+        Guid id,
+        DraftDescriptionRequest request,
+        ScanService service,
+        CancellationToken cancellationToken) =>
+        Results.Ok(await service.DraftDescriptionAsync(id, request, cancellationToken));
+
+    private static async Task<IResult> DraftDescriptionDraftAsync(
+        DraftDescriptionRequest request,
+        ScanService service,
+        CancellationToken cancellationToken) =>
+        Results.Ok(await service.DraftDescriptionAsync(null, request, cancellationToken));
 
     private static async Task<IResult> CheckWorkspaceLivenessAsync(
         Guid id,
@@ -230,6 +284,21 @@ public static class ApiEndpoints
         LivenessService service,
         CancellationToken cancellationToken) =>
         Results.Ok(await service.CheckListingAsync(id, cancellationToken));
+
+    private static async Task<IResult> RefreshListingDetailsAsync(
+        Guid id,
+        ListingService service,
+        CancellationToken cancellationToken) =>
+        Results.Ok(await service.RefreshDetailsAsync(id, cancellationToken));
+
+    private static async Task<IResult> ResolveListingApplyUrlAsync(
+        Guid id,
+        ListingService service,
+        CancellationToken cancellationToken)
+    {
+        var url = await service.ResolveApplyUrlAsync(id, cancellationToken);
+        return Results.Ok(new { url, employer = !CompanyWebsiteLogoClient.IsJobBoardHost(url) });
+    }
 
     private static async Task<IResult> ListRunsAsync(
         Guid id,

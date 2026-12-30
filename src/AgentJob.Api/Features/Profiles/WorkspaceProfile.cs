@@ -15,6 +15,11 @@ public sealed record SearchProfile
     public decimal? MinSalary { get; init; }
     public string Currency { get; init; } = "EUR";
     public List<string> ExcludeKeywords { get; init; } = [];
+    /// <summary>
+    /// "Describe what you don't want" text. Keywords are extracted from it (and the AI suggests more)
+    /// and merged with ExcludeKeywords, mirroring the search description in SourceOptions.
+    /// </summary>
+    public string ExcludeDescription { get; init; } = "";
     /// <summary>Elimination rules, one per line, e.g. "Reject if not stated: Germany or remote [germany, remote]".</summary>
     public string HardRules { get; init; } = "";
     public string Notes { get; init; } = "";
@@ -40,6 +45,9 @@ public sealed record SearchProfile
         MinSalary = MinSalary is > 0 ? MinSalary : null,
         Currency = string.IsNullOrWhiteSpace(Currency) ? "EUR" : Currency.Trim().ToUpperInvariant(),
         ExcludeKeywords = CleanList(ExcludeKeywords, 100),
+        ExcludeDescription = (ExcludeDescription ?? "").Trim() is { Length: > 800 } longExclude
+            ? longExclude[..800]
+            : (ExcludeDescription ?? "").Trim(),
         HardRules = HardRuleParser.Format(HardRuleParser.Parse(HardRules)),
         Notes = (Notes ?? "").Trim(),
         CoverLetterLanguage = NormalizeChoice(CoverLetterLanguage, CoverLetterLanguages),
@@ -70,29 +78,42 @@ public sealed record SearchProfile
 public sealed record SourceOptions
 {
     public const int MaxResultsPerTerm = 1000;
-    public const int MaxTerms = 10;
+    public const int MaxTerms = 20;
 
-    public List<string> Boards { get; init; } = ["linkedin"];
-    /// <summary>JobSpy search_term values. Empty means derive from profile roles or the workspace goal.</summary>
+    public List<string> Boards { get; init; } = ["linkedin", "indeed"];
+    /// <summary>Search terms sent to the boards. Empty means derive from the description, profile roles or the workspace goal.</summary>
     public List<string> Terms { get; init; } = [];
+    /// <summary>
+    /// LinkedIn-style "Describe the job you want" text. Keywords are extracted from it by the
+    /// planner and the AI turns it into extra search terms; empty means keywords only.
+    /// </summary>
+    public string Description { get; init; } = "";
     public string Location { get; init; } = "";
-    public int ResultsPerTerm { get; init; } = 50;
+    /// <summary>How many jobs one search term collects per board; one call fetches the whole batch.</summary>
+    public int ResultsPerTerm { get; init; } = 1000;
     public int? HoursOld { get; init; } = 720;
 
     public bool RemoteOnly { get; init; }
     public bool EasyApplyOnly { get; init; }
     public string JobType { get; init; } = "";
     public string IndeedCountry { get; init; } = "usa";
+    /// <summary>Always on: full descriptions are read from the cached search record or the posting page. Not configurable.</summary>
     public bool FetchDescriptions { get; init; } = true;
-    public int MaxDetailsPerRun { get; init; } = 40;
+    /// <summary>
+    /// How many LinkedIn job pages one batch may read for logos, descriptions, posting age and
+    /// applicant counts. LinkedIn previews carry none of them and a batch is at most 50 jobs, so
+    /// the default of 100 covers every listing of a batch; what a batch cannot read is carried
+    /// over to the next one, and LinkedIn's own rate limit stops the reads.
+    /// </summary>
+    public int MaxDetailsPerRun { get; init; } = 100;
 
     /// <summary>
-    /// The boards JobSpy's MCP search_jobs tool accepts as site_name values. Everything the
-    /// app searches goes through JobSpy, so no other board can be selected.
+    /// The boards the crawler can search. Everything the app searches goes through one of
+    /// these scrapers, so no other board can be selected.
     /// </summary>
     public static IReadOnlyList<string> BoardsAllowed { get; } =
     [
-        "linkedin", "indeed", "zip_recruiter", "glassdoor", "bayt", "naukri", "bdjobs", "hellowork", "seek",
+        "linkedin", "indeed", "xing", "bayt", "naukri", "bdjobs", "hellowork", "seek",
     ];
 
     public static IReadOnlyList<string> JobTypesAllowed { get; } =
@@ -102,18 +123,22 @@ public sealed record SourceOptions
     {
         var boards = SearchProfile.CleanList(Boards, 40).Select(b => b.ToLowerInvariant())
             .Where(b => BoardsAllowed.Contains(b)).Distinct().ToList();
-        if (boards.Count == 0) boards = ["linkedin"];
+        if (boards.Count == 0) boards = ["linkedin", "indeed"];
         var jobType = (JobType ?? "").Trim().ToLowerInvariant();
         if (!JobTypesAllowed.Contains(jobType)) jobType = "";
         return this with
         {
             Boards = boards,
             Terms = SearchProfile.CleanList(Terms, 100).Take(MaxTerms).ToList(),
+            Description = (Description ?? "").Trim() is { Length: > 800 } longDescription
+                ? longDescription[..800]
+                : (Description ?? "").Trim(),
             Location = (Location ?? "").Trim(),
-            ResultsPerTerm = Math.Clamp(ResultsPerTerm <= 0 ? 50 : ResultsPerTerm, 1, MaxResultsPerTerm),
+            ResultsPerTerm = Math.Clamp(ResultsPerTerm <= 0 ? 1000 : ResultsPerTerm, 1, MaxResultsPerTerm),
             HoursOld = HoursOld is > 0 ? Math.Clamp(HoursOld.Value, 1, 24 * 365) : null,
             JobType = jobType,
             IndeedCountry = string.IsNullOrWhiteSpace(IndeedCountry) ? "usa" : IndeedCountry.Trim().ToLowerInvariant(),
+            FetchDescriptions = true,
             MaxDetailsPerRun = Math.Clamp(MaxDetailsPerRun, 0, 100),
         };
     }

@@ -8,7 +8,9 @@ using AgentJob.Api.Features.Candidate;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Listings;
 using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Settings;
+using AgentJob.Api.Crawler;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Assistant;
@@ -60,6 +62,21 @@ public sealed record AutofillDraftRequest(
 
 public sealed record AutofillDraftResponseDto(string Answer, string Model);
 
+/// <summary>
+/// Live search setup the description draft is grounded in: the keywords the score box measures,
+/// the boards, location/time filters, active exclusions and the best titles the current filter
+/// returned. The drafted brief is written to line up with what "Why this score" shows.
+/// </summary>
+public sealed record SearchBriefContext(
+    IReadOnlyList<string> Keywords,
+    IReadOnlyList<string> Boards,
+    string Location,
+    int? HoursOld = null,
+    bool RemoteOnly = false,
+    string JobType = "",
+    IReadOnlyList<string>? Exclusions = null,
+    IReadOnlyList<string>? TopTitles = null);
+
 /// <summary>What the model proposes to record in an ATS skill file after an application attempt.</summary>
 public sealed record AssistantAtsSkill(
     string Name,
@@ -94,6 +111,7 @@ public sealed class AiAssistantService(
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             MaxConnectionsPerServer = 8,
+            Proxy = SystemProxySwitch.Instance,
         };
         return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(90) };
     }
@@ -262,7 +280,7 @@ public sealed class AiAssistantService(
             var workspace = await db.Workspaces.AsNoTracking().FirstOrDefaultAsync(w => w.Id == request.WorkspaceId.Value, cancellationToken);
             if (workspace is not null)
             {
-                cvText = workspace.CvText ?? "";
+                cvText = WorkspaceResume.ForAi(workspace);
                 searchProfile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
             }
         }
@@ -279,7 +297,7 @@ public sealed class AiAssistantService(
                     var workspace = await db.Workspaces.AsNoTracking().FirstOrDefaultAsync(w => w.Id == listing.WorkspaceId, cancellationToken);
                     if (workspace is not null)
                     {
-                        cvText = workspace.CvText ?? "";
+                        cvText = WorkspaceResume.ForAi(workspace);
                         searchProfile ??= WorkspaceJson.ReadProfile(workspace.ProfileJson);
                     }
                 }
@@ -287,13 +305,14 @@ public sealed class AiAssistantService(
         }
         if (cvText.Length == 0)
         {
+            // Only the pasted text resume reaches the model; a workspace without one contributes nothing.
             var workspace = await db.Workspaces.AsNoTracking()
-                .Where(w => w.CvText != "")
+                .Where(w => w.ResumeText != "")
                 .OrderByDescending(w => w.UpdatedAt)
                 .FirstOrDefaultAsync(cancellationToken);
             if (workspace is not null)
             {
-                cvText = workspace.CvText ?? "";
+                cvText = WorkspaceResume.ForAi(workspace);
                 searchProfile ??= WorkspaceJson.ReadProfile(workspace.ProfileJson);
             }
         }
@@ -602,7 +621,7 @@ public sealed class AiAssistantService(
     }
 
     /// <summary>
-    /// Asks the configured model for extra JobSpy search terms derived from the user's keywords,
+    /// Asks the configured model for extra search terms derived from the user's keywords,
     /// the target country and the CV, so wording variants and local-language titles are covered.
     /// Returns an empty list when the assistant is disabled or the reply cannot be used.
     /// </summary>
@@ -617,19 +636,20 @@ public sealed class AiAssistantService(
         string skillContext = "",
         IReadOnlyList<string>? proven = null,
         IReadOnlyList<string>? avoided = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string description = "")
     {
-        if (keywords.Count == 0) return [];
+        if (keywords.Count == 0 && string.IsNullOrWhiteSpace(description)) return [];
         var current = await settings.GetAsync(cancellationToken);
         if (!current.AiEnabled) return [];
 
         var prompt = new StringBuilder();
-        prompt.AppendLine("You plan job-board search queries for a job finder that sends each query to JobSpy, which searches LinkedIn, Indeed, Glassdoor, ZipRecruiter, Bayt, Naukri, BDJobs, HelloWork and Seek.");
+        prompt.AppendLine("You plan job-board search queries for a job finder that sends each query to its job-board crawler, which searches LinkedIn, Indeed, Xing, Bayt, Naukri, BDJobs, HelloWork and Seek.");
         prompt.AppendLine("Each query is matched against job title and description text, so it must be a short 1-4 word search phrase, never a sentence or a boolean expression.");
         prompt.AppendLine("Allowed query syntax is plain search words only; never use AND, OR, quotes, parentheses, minus signs, site: or field prefixes.");
         prompt.AppendLine("Goal: maximum recall and relevance for the candidate's keywords. Add synonyms, local-language job titles for the target country, and combinations of the keywords with the candidate's strongest CV skills.");
         prompt.AppendLine("Do not repeat any existing query. Do not invent skills the candidate does not have. Never include company names, salaries or locations in the query.");
-        prompt.AppendLine("Reply with JSON only: {\"terms\":[\"...\"]} with at most 8 terms.");
+        prompt.AppendLine("Reply with JSON only: {\"terms\":[\"...\"]} with at most 12 terms.");
         prompt.AppendLine();
         if (!string.IsNullOrWhiteSpace(skillContext))
         {
@@ -638,6 +658,14 @@ public sealed class AiAssistantService(
             prompt.AppendLine();
         }
         prompt.AppendLine("Existing queries (do not repeat): " + string.Join("; ", keywords.Take(12)));
+        if (!string.IsNullOrWhiteSpace(description))
+        {
+            prompt.AppendLine();
+            prompt.AppendLine("What the candidate wants, in their own words (turn this into short search queries for matching job titles and skills; keep the location and work-mode wishes out of the queries because the board filter handles them):");
+            prompt.AppendLine(Shorten(description.Trim(), 1500));
+            prompt.AppendLine("Spend at least half of your terms on this description: real job titles a posting would use (seniority-adjusted and in the target country's language when it differs) plus the concrete skills it names. Never answer with the description copied as one query.");
+            prompt.AppendLine();
+        }
         if (proven is { Count: > 0 })
             prompt.AppendLine("Measured best queries for this workspace from earlier scans (already scheduled; build on them, do not repeat): " + string.Join("; ", proven));
         if (avoided is { Count: > 0 })
@@ -671,6 +699,166 @@ public sealed class AiAssistantService(
     }
 
     /// <summary>
+    /// Asks the configured model which keywords a free-text "describe what you don't want"
+    /// paragraph means, so the exclusion keywords match real listing wording. Falls back to the
+    /// deterministic planner extraction when the assistant is disabled or the reply is unusable.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> SuggestExcludeKeywordsAsync(
+        string description,
+        string location = "",
+        string country = "",
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(description)) return [];
+        var fallback = SearchQueryPlanner.ExcludeKeywordsFromDescription(description);
+        var current = await settings.GetAsync(cancellationToken);
+        if (!current.AiEnabled) return fallback;
+
+        var prompt = new StringBuilder();
+        prompt.AppendLine("You turn a candidate's \"what I do NOT want\" note into job-listing exclusion keywords for a job finder.");
+        prompt.AppendLine("Every keyword is matched against the job title and description text; if all words of a keyword appear, the listing is rejected.");
+        prompt.AppendLine("So return the words that actually appear in such job ads: skills, tools, seniority words, department names, company types and local-language equivalents.");
+        prompt.AppendLine("Rules: 1-3 word keywords only, never a sentence, never a boolean expression, never negation words such as no/not/avoid, never location or work-mode words (the board filter handles those).");
+        prompt.AppendLine("Do not duplicate an existing exclusion keyword. Reply with JSON only: {\"terms\":[\"...\"]} with at most 12 keywords.");
+        prompt.AppendLine();
+        if (fallback.Count > 0)
+            prompt.AppendLine("Existing exclusion keywords (do not repeat): " + string.Join("; ", fallback.Take(20)));
+        if (!string.IsNullOrWhiteSpace(location)) prompt.AppendLine("Location: " + location.Trim());
+        if (!string.IsNullOrWhiteSpace(country)) prompt.AppendLine("Country code: " + country.Trim().ToUpperInvariant());
+        prompt.AppendLine();
+        prompt.AppendLine("What the candidate does NOT want, in their own words:");
+        prompt.AppendLine(Shorten(description.Trim(), 1500));
+
+        try
+        {
+            var reply = await CompleteAsync(
+            [
+                new AssistantMessageDto("system", "You extract concise exclusion keywords from a candidate's negative job preferences. Reply with valid JSON only."),
+                new AssistantMessageDto("user", prompt.ToString()),
+            ], cancellationToken);
+            var terms = ParseSuggestedTerms(reply)
+                .Where(term => term.Length >= 2)
+                .Where(term => !fallback.Contains(term, StringComparer.OrdinalIgnoreCase))
+                .Take(12)
+                .ToList();
+            return fallback.Concat(terms).ToList();
+        }
+        catch (Exception error) when (error is AssistantException or JsonException or HttpRequestException or TaskCanceledException or InvalidOperationException)
+        {
+            logger.LogWarning(error, "AI exclusion keyword suggestion failed");
+            return fallback;
+        }
+    }
+
+    /// <summary>
+    /// Writes the short search brief for the workspace settings description box from the candidate's
+    /// pasted resume text, profile and live search filters. With <paramref name="exclude"/> set it drafts
+    /// the "describe what you don't want" text instead, mirroring the wanted-job brief. Returns null when
+    /// the assistant is disabled or the reply cannot be used, so the caller can fall back to the
+    /// deterministic draft.
+    /// </summary>
+    public async Task<string?> DraftSearchDescriptionAsync(
+        string? cvText,
+        IReadOnlyList<string> roles,
+        IReadOnlyList<string> skills,
+        string seniority,
+        string location,
+        string country,
+        IReadOnlyList<string> workModes,
+        int? minSalary,
+        string currency,
+        string currentDescription,
+        string wantDescription,
+        bool exclude,
+        SearchBriefContext? search = null,
+        CancellationToken cancellationToken = default)
+    {
+        var current = await settings.GetAsync(cancellationToken);
+        if (!current.AiEnabled) return null;
+
+        var prompt = new StringBuilder();
+        if (exclude)
+        {
+            prompt.AppendLine("You write the \"describe what I do NOT want\" box of a job search workspace, in the candidate's voice.");
+            prompt.AppendLine("Base it only on the resume text, profile, live search filters and \"job I want\" text below: rule out roles clearly outside the candidate's field or below their seniority, the skills/stacks that are clearly absent from the resume text, the work modes they did not pick, and the roles the current filters keep returning that do not fit.");
+            prompt.AppendLine("Start with \"No\" and keep the items comma separated, for example: No junior or internship roles, no PHP or Salesforce, no on-site only jobs.");
+            prompt.AppendLine("Never invent preferences, companies, salaries or locations the candidate did not express. Every exclusion keyword you name drops listings on its own, so keep to words the candidate really rejects. Plain paragraph, at most 40 words, English, no quotes, no bullet list, no greeting.");
+            if (!string.IsNullOrWhiteSpace(wantDescription))
+            {
+                prompt.AppendLine();
+                prompt.AppendLine("\"Job I want\" text (mirror it):");
+                prompt.AppendLine(Shorten(wantDescription.Trim(), 1200));
+            }
+        }
+        else
+        {
+            prompt.AppendLine("You write the \"describe the job you want\" box of a job search workspace, in the candidate's voice.");
+            prompt.AppendLine("Base it only on the resume text, profile and live search filters below: name the role titles the resume text clearly fits, the strongest concrete skills it shows, the work mode and location wishes, and the salary wish when given.");
+            prompt.AppendLine("The desk scores every listing in a \"Match skills\" box with three lines: Title match (target roles), Job skills (the skills the job asks for, matched against the profile and the resume text) and Search keywords (the active keywords below, title counts fully, description counts less). Write the brief so those three lines line up: name the role titles, the strongest resume-text skills and the active search keywords, and prefer wording that matches the titles the current filters already return.");
+            prompt.AppendLine("Plain paragraph, at most 45 words, English, no quotes, no bullet list, no greeting. Never invent skills, employers or years of experience that the resume text does not support.");
+        }
+        if (!string.IsNullOrWhiteSpace(currentDescription))
+        {
+            prompt.AppendLine();
+            prompt.AppendLine("Existing draft (keep the candidate's wishes, tighten the wording, do not start over):");
+            prompt.AppendLine(Shorten(currentDescription.Trim(), 1200));
+        }
+        prompt.AppendLine();
+        if (roles.Count > 0) prompt.AppendLine("Target roles: " + string.Join("; ", roles.Take(8)));
+        if (skills.Count > 0) prompt.AppendLine("Profile skills: " + string.Join(", ", skills.Take(25)));
+        if (!string.IsNullOrWhiteSpace(seniority)) prompt.AppendLine($"Seniority: {seniority}");
+        if (workModes.Count > 0) prompt.AppendLine("Accepted work modes: " + string.Join(", ", workModes));
+        if (!string.IsNullOrWhiteSpace(location)) prompt.AppendLine("Location: " + location.Trim());
+        if (!string.IsNullOrWhiteSpace(country)) prompt.AppendLine("Country code: " + country.Trim().ToUpperInvariant());
+        if (minSalary is > 0) prompt.AppendLine($"Minimum salary: {minSalary} {currency}");
+        if (search is not null)
+        {
+            prompt.AppendLine();
+            prompt.AppendLine("Live search filters:");
+            if (search.Keywords.Count > 0) prompt.AppendLine("- Active search keywords (the Search keywords score line): " + string.Join(", ", search.Keywords.Take(20)));
+            if (search.Boards.Count > 0) prompt.AppendLine("- Boards: " + string.Join(", ", search.Boards));
+            if (!string.IsNullOrWhiteSpace(search.Location)) prompt.AppendLine("- Search location: " + search.Location.Trim());
+            if (search.HoursOld is > 0) prompt.AppendLine($"- Posted within {search.HoursOld} hours");
+            if (search.RemoteOnly) prompt.AppendLine("- Remote only filter is on");
+            if (!string.IsNullOrWhiteSpace(search.JobType)) prompt.AppendLine("- Job type filter: " + search.JobType.Trim());
+            if (search.Exclusions is { Count: > 0 }) prompt.AppendLine("- Already excluded keywords: " + string.Join(", ", search.Exclusions.Take(20)));
+            if (search.TopTitles is { Count: > 0 })
+            {
+                prompt.AppendLine("- Best titles the current filters returned:");
+                foreach (var title in search.TopTitles.Take(10)) prompt.AppendLine("  * " + title);
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(cvText))
+        {
+            prompt.AppendLine();
+            prompt.AppendLine("Candidate resume text (truncated):");
+            prompt.AppendLine(Shorten(cvText.Trim(), 5000));
+        }
+        prompt.AppendLine();
+        prompt.AppendLine("Reply with JSON only: {\"description\":\"...\"}");
+
+        try
+        {
+            var reply = await CompleteAsync(
+            [
+                new AssistantMessageDto("system", exclude
+                    ? "You write a concise exclusion brief for a job search workspace from the candidate's resume text, profile and live search filters. Reply with valid JSON only."
+                    : "You write a concise job-wish brief for a job search workspace from the candidate's resume text, profile and live search filters. Reply with valid JSON only."),
+                new AssistantMessageDto("user", prompt.ToString()),
+            ], cancellationToken);
+            using var document = JsonDocument.Parse(ExtractJson(reply));
+            var text = Regex.Replace(ReadString(document.RootElement, "description"), @"\s+", " ").Trim();
+            if (text.Length > 800) text = text[..800];
+            return text.Length >= 12 ? text : null;
+        }
+        catch (Exception error) when (error is AssistantException or JsonException or HttpRequestException or TaskCanceledException or InvalidOperationException)
+        {
+            logger.LogWarning(error, "AI description draft failed");
+            return null;
+        }
+    }
+
+    /// <summary>
     /// After a scan, asks the model what the run taught about searching: which query wording
     /// found results, which boards blocked us and how. The returned lessons are appended to the
     /// generic search skill so the next planning call reads them, like ATS skill learning does.
@@ -688,7 +876,7 @@ public sealed class AiAssistantService(
         if (!current.AiEnabled) return [];
 
         var prompt = new StringBuilder();
-        prompt.AppendLine("You maintain a reusable skill note for job-board searching with JobSpy.");
+        prompt.AppendLine("You maintain a reusable skill note for job-board searching with the crawler.");
         prompt.AppendLine("A scan just finished. Record ONLY short, general, reusable search lessons (not one-off details about a single job).");
         prompt.AppendLine("Examples of good lessons: a wording that a board matches well, a language preference, a rate-limit or board behaviour, a keyword combination that produced the best matches.");
         prompt.AppendLine("Never invent results that the summary does not show. Never add company names or candidate personal data.");
@@ -713,7 +901,7 @@ public sealed class AiAssistantService(
         {
             var reply = await CompleteAsync(
             [
-                new AssistantMessageDto("system", "You distill reusable job-search lessons for a JobSpy search planner. Reply with valid JSON only."),
+                new AssistantMessageDto("system", "You distill reusable job-search lessons for a job-search planner. Reply with valid JSON only."),
                 new AssistantMessageDto("user", prompt.ToString()),
             ], cancellationToken);
             return ParseSuggestedTerms(reply, "lessons");
@@ -731,7 +919,7 @@ public sealed class AiAssistantService(
     {
         var lessons = string.Equals(propertyName, "lessons", StringComparison.Ordinal);
         var maxLength = lessons ? 200 : 60;
-        var maxCount = lessons ? 3 : 8;
+        var maxCount = lessons ? 3 : 12;
         var result = new List<string>();
         using var document = JsonDocument.Parse(ExtractJson(reply));
         if (!document.RootElement.TryGetProperty(propertyName, out var terms) || terms.ValueKind != JsonValueKind.Array)
@@ -872,8 +1060,9 @@ public sealed class AiAssistantService(
                 system.AppendLine($"Skills: {string.Join(", ", profile.Skills)}");
                 system.AppendLine($"Locations: {string.Join(", ", profile.Locations)} {profile.Country}".Trim());
                 system.AppendLine($"Minimum score: {profile.MinScore}");
-                if (workspace.CvText.Length > 0)
-                    system.AppendLine("CV text (truncated): " + (workspace.CvText.Length > 8000 ? workspace.CvText[..8000] : workspace.CvText));
+                var resumeText = WorkspaceResume.ForAi(workspace);
+                if (resumeText.Length > 0)
+                    system.AppendLine("Resume text (truncated): " + (resumeText.Length > 8000 ? resumeText[..8000] : resumeText));
             }
         }
 
@@ -938,7 +1127,8 @@ public sealed class AiAssistantService(
         prompt.AppendLine($"Candidate: {candidate.FirstName} {candidate.LastName}".Trim());
         prompt.AppendLine($"Target roles: {string.Join(", ", profile.Roles)}");
         prompt.AppendLine($"Skills: {string.Join(", ", profile.Skills)}");
-        prompt.AppendLine($"CV: {(workspace.CvText.Length > 8000 ? workspace.CvText[..8000] : workspace.CvText)}");
+        var resumeText = WorkspaceResume.ForAi(workspace);
+        prompt.AppendLine($"Resume: {(resumeText.Length > 8000 ? resumeText[..8000] : resumeText)}");
 
         var reply = await CompleteAsync(
         [
@@ -980,7 +1170,8 @@ public sealed class AiAssistantService(
         prompt.AppendLine($"Skills: {string.Join(", ", profile.Skills)}");
         prompt.AppendLine($"Country: {profile.Country}; work modes: {string.Join(", ", profile.WorkModes)}; seniority: {profile.Seniority}");
         prompt.AppendLine($"Notes: {profile.Notes}");
-        prompt.AppendLine($"CV: {(workspace.CvText.Length > 6000 ? workspace.CvText[..6000] : workspace.CvText)}");
+        var resumeText = WorkspaceResume.ForAi(workspace);
+        prompt.AppendLine($"Resume: {(resumeText.Length > 6000 ? resumeText[..6000] : resumeText)}");
 
         var reply = await CompleteAsync(
         [

@@ -5,7 +5,10 @@ const fsp = require('node:fs/promises');
 const http = require('node:http');
 const path = require('node:path');
 
-const APP_NAME = 'AgentJob';
+const APP_NAME = 'agent-job';
+// The per-user folder keeps its original name so existing installs keep their database,
+// CV files and browser profile.
+const DATA_FOLDER = 'AgentJob';
 const APP_SCHEME = 'app';
 const APP_HOST = 'agentjob';
 const API_PORT = Number(process.env.AGENTJOB_API_PORT || 5229);
@@ -14,7 +17,7 @@ const RENDERER_DEV_URL = process.env.VITE_DEV_SERVER_URL || process.env.AGENTJOB
 const IS_DEV = !app.isPackaged;
 
 app.setName(APP_NAME);
-app.setPath('userData', path.join(app.getPath('appData'), APP_NAME));
+app.setPath('userData', path.join(app.getPath('appData'), DATA_FOLDER));
 
 const userDataDir = app.getPath('userData');
 const customDataDir = process.env.AGENTJOB_DATA_DIR ? path.resolve(process.env.AGENTJOB_DATA_DIR) : null;
@@ -231,7 +234,7 @@ function createWindow() {
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return;
     log(`Renderer failed to load (${errorCode} ${errorDescription}): ${validatedUrl}`);
-    dialog.showErrorBox(APP_NAME, `The AgentJob interface could not be loaded.\n\n${errorDescription} (${errorCode})`);
+    dialog.showErrorBox(APP_NAME, `The agent-job interface could not be loaded.\n\n${errorDescription} (${errorCode})`);
     app.quit();
   });
 
@@ -329,7 +332,7 @@ function resolveApiLaunch() {
   if (app.isPackaged) {
     const exe = path.join(process.resourcesPath, 'api', 'AgentJob.Api.exe');
     if (!fs.existsSync(exe)) {
-      throw new Error(`The bundled AgentJob backend was not found at ${exe}.`);
+      throw new Error(`The bundled agent-job backend was not found at ${exe}.`);
     }
     return { command: exe, args: [], cwd: path.dirname(exe) };
   }
@@ -337,7 +340,7 @@ function resolveApiLaunch() {
   const apiDir = path.resolve(__dirname, '..', '..', 'AgentJob.Api');
   const project = path.join(apiDir, 'AgentJob.Api.csproj');
   if (!fs.existsSync(project)) {
-    throw new Error(`The AgentJob API project was not found at ${project}.`);
+    throw new Error(`The agent-job API project was not found at ${project}.`);
   }
   return {
     command: 'dotnet',
@@ -389,7 +392,7 @@ function spawnBackend() {
     if (!quitting && backendReady) {
       dialog.showErrorBox(
         APP_NAME,
-        `The AgentJob backend stopped unexpectedly (code ${code ?? 'unknown'}).\n\nSee ${apiLogPath} for details.`,
+        `The agent-job backend stopped unexpectedly (code ${code ?? 'unknown'}).\n\nSee ${apiLogPath} for details.`,
       );
       app.quit();
     }
@@ -448,12 +451,12 @@ async function waitForApi(baseUrl, timeoutMs) {
       const detail = apiExitInfo.error
         ? apiExitInfo.error.message
         : `exit code ${apiExitInfo.code ?? 'unknown'}`;
-      throw new Error(`The AgentJob backend did not start (${detail}).\n\n${readApiLogTail()}\nLog file: ${apiLogPath}`);
+      throw new Error(`The agent-job backend did not start (${detail}).\n\n${readApiLogTail()}\nLog file: ${apiLogPath}`);
     }
     if (await isApiAlive(baseUrl)) return;
     await delay(250);
   }
-  throw new Error(`The AgentJob backend did not become ready at ${baseUrl}.\n\n${readApiLogTail()}\nLog file: ${apiLogPath}`);
+  throw new Error(`The agent-job backend did not become ready at ${baseUrl}.\n\n${readApiLogTail()}\nLog file: ${apiLogPath}`);
 }
 
 function delay(ms) {
@@ -483,6 +486,6 @@ function rotateApiLog() {
 
 function handleFatalError(error) {
   log(`Fatal startup error: ${error?.stack || error}`);
-  dialog.showErrorBox(APP_NAME, `AgentJob could not start.\n\n${error?.message || error}`);
+  dialog.showErrorBox(APP_NAME, `agent-job could not start.\n\n${error?.message || error}`);
   app.quit();
 }

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Data;
+using AgentJob.Api.Features.Common;
 
 namespace AgentJob.Api.Features.Listings;
 
@@ -15,7 +16,14 @@ public sealed record LinkedInPageData(
     string? JobType,
     string? JobFunction,
     string? CompanyIndustry,
-    string? CompanyUrl = null);
+    string? CompanyUrl = null,
+    string? PostedText = null,
+    string? ApplicantsText = null,
+    int? ApplicantsCount = null,
+    string? ListingType = null,
+    string? WorkFromHomeType = null,
+    string? CompanyWebsite = null,
+    bool? EasyApply = null);
 
 public enum LinkedInPageStatus
 {
@@ -25,27 +33,41 @@ public enum LinkedInPageStatus
     Failed,
 }
 
-public sealed record LinkedInPageResult(LinkedInPageStatus Status, LinkedInPageData? Data, string? Error = null);
+public sealed record LinkedInPageResult(
+    LinkedInPageStatus Status,
+    LinkedInPageData? Data,
+    string? Error = null,
+    TimeSpan? RetryAfter = null);
 
 /// <summary>
-/// Reads the public LinkedIn job page for one posting. JobSpy's preview records carry no company
+/// Reads the public LinkedIn job page for one posting. LinkedIn preview records carry no company
 /// logo or description for LinkedIn, and the guest search API rate-limits aggressively, so the
 /// listing page itself is the only place those details can be filled in. Callers are responsible
 /// for spacing the requests and stopping on HTTP 429.
 /// </summary>
-public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger)
+public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger, LinkedInPageBrowser? browser = null)
 {
-    private static readonly HttpClient Http = CreateClient();
+    private static readonly Lock HttpLock = new();
+    private static HttpClient _http = CreateClient();
+
+    /// <summary>
+    /// Until when the plain requests are known to answer HTTP 429, so the automation browser is
+    /// asked first instead of burning a request on a block that is already there.
+    /// </summary>
+    private DateTimeOffset _browserUntil = DateTimeOffset.MinValue;
 
     private static HttpClient CreateClient()
     {
         var handler = new SocketsHttpHandler
         {
             AutomaticDecompression = DecompressionMethods.All,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            // Short-lived connections: a pooled connection that LinkedIn has throttled keeps
+            // answering HTTP 429 for its whole lifetime, while a fresh one walks past the block.
+            PooledConnectionLifetime = TimeSpan.FromSeconds(20),
             // Never replay cookies: once LinkedIn hands out a bot-check or session cookie, reusing
             // it makes every later request fail with HTTP 999.
             UseCookies = false,
+            Proxy = SystemProxySwitch.Instance,
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
         client.DefaultRequestHeaders.TryAddWithoutValidation(
@@ -58,7 +80,31 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
         return client;
     }
 
-    /// <summary>Extracts the numeric LinkedIn job id from a listing's URL or JobSpy external id.</summary>
+    /// <summary>
+    /// Drops the pooled connections after a rate limit, so the next read starts on a new
+    /// connection instead of the one LinkedIn just answered with HTTP 429.
+    /// </summary>
+    private static void ResetConnections()
+    {
+        lock (HttpLock)
+        {
+            var old = _http;
+            _http = CreateClient();
+            // Disposed off the calling thread: a read that is still in flight on the old client
+            // must not fail because the pool was dropped under it.
+            _ = Task.Run(old.Dispose);
+        }
+    }
+
+    private static HttpClient Http
+    {
+        get
+        {
+            lock (HttpLock) return _http;
+        }
+    }
+
+    /// <summary>Extracts the numeric LinkedIn job id from a listing's URL or external id.</summary>
     public static string? JobIdFrom(Listing listing)
     {
         if (!string.IsNullOrWhiteSpace(listing.JobUrl))
@@ -68,15 +114,32 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
         }
         if (!string.IsNullOrWhiteSpace(listing.ExternalId))
         {
-            // JobSpy stores LinkedIn ids as "li-4503080338".
+            // LinkedIn ids are stored as "li-4503080338".
             var idMatch = DigitRun().Match(listing.ExternalId);
             if (idMatch.Success) return idMatch.Value;
         }
         return null;
     }
 
-    public virtual Task<LinkedInPageResult> FetchAsync(string jobId, CancellationToken cancellationToken = default) =>
-        FetchUrlAsync($"https://www.linkedin.com/jobs/view/{jobId}", jobId, Parse, cancellationToken);
+    public virtual async Task<LinkedInPageResult> FetchAsync(string jobId, CancellationToken cancellationToken = default)
+    {
+        var guestUrl = $"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{jobId}";
+        // LinkedIn's bot wall blocks this client's plain requests for a stretch of time after a
+        // few reads, while the automation browser loads the same public fragment every time.
+        // Once blocked, the browser is asked first and the plain client is only retried later.
+        if (browser is not null && DateTimeOffset.UtcNow < _browserUntil)
+        {
+            var viaBrowser = await FetchInBrowserAsync(guestUrl, jobId, 429, Parse, cancellationToken);
+            if (viaBrowser is { Status: LinkedInPageStatus.Ok }) return viaBrowser;
+        }
+        // The public guest posting fragment carries the same details as the job page (description,
+        // logo, criteria, posting age, applicants) and answers in about a second instead of being
+        // bounced to the sign-in wall, so it is read first. The job page stays the fallback.
+        var guest = await FetchUrlAsync(guestUrl, jobId, Parse, cancellationToken);
+        if (guest.Status is LinkedInPageStatus.Ok or LinkedInPageStatus.RateLimited) return guest;
+        var page = await FetchUrlAsync($"https://www.linkedin.com/jobs/view/{jobId}", jobId, Parse, cancellationToken);
+        return page.Status == LinkedInPageStatus.Ok ? page : guest;
+    }
 
     /// <summary>
     /// Reads the company logo from a public LinkedIn company page
@@ -92,7 +155,41 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
     private static LinkedInPageData? ParseCompanyData(string html)
     {
         var logo = ParseCompanyLogo(html);
-        return logo is null ? null : new LinkedInPageData(null, logo, null, null, null, null);
+        var website = ParseCompanyWebsite(html);
+        if (logo is null && website is null) return null;
+        return new LinkedInPageData(null, logo, null, null, null, null, CompanyWebsite: website);
+    }
+
+    /// <summary>
+    /// Reads the employer website a public LinkedIn company page links to. The page keeps the link
+    /// behind its redirect endpoint (<c>?url=…&amp;trk=about_website</c>), so the target is decoded
+    /// out of it. LinkedIn's own links are never returned.
+    /// </summary>
+    public static string? ParseCompanyWebsite(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return null;
+        var normalized = html.Replace("\\/", "/").Replace("\\u0026", "&");
+        foreach (Match match in WebsiteLink().Matches(normalized))
+        {
+            var href = WebUtility.HtmlDecode(match.Groups[1].Value).Trim();
+            var target = href;
+            var index = href.IndexOf("url=", StringComparison.OrdinalIgnoreCase);
+            if (index >= 0 && href.Contains("redir/redirect", StringComparison.OrdinalIgnoreCase))
+            {
+                var value = href[(index + 4)..];
+                var end = value.IndexOf('&');
+                if (end >= 0) value = value[..end];
+                target = Uri.UnescapeDataString(value);
+            }
+            if (!target.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+                !target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) continue;
+            if (target.Contains("linkedin.com", StringComparison.OrdinalIgnoreCase)) continue;
+            if (target.Contains("licdn.com", StringComparison.OrdinalIgnoreCase)) continue;
+            var query = target.IndexOf('?');
+            if (query > 0) target = target[..query];
+            return target.Trim();
+        }
+        return null;
     }
 
     private async Task<LinkedInPageResult> FetchUrlAsync(
@@ -107,12 +204,29 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
             var code = (int)response.StatusCode;
             if (code is 429 or 999)
             {
-                logger.LogWarning("LinkedIn page {Label} answered HTTP {Code}", label, code);
-                return new LinkedInPageResult(LinkedInPageStatus.RateLimited, null, $"HTTP {code}");
+                // LinkedIn's 429 is a JavaScript challenge page (Cloudflare), not a hard wall: the
+                // automation browser runs the challenge and loads the same public page, so it is
+                // tried before the read is given up as rate limited. The Retry-After header, when
+                // LinkedIn sends one, tells the caller how long the block lasts.
+                var retryAfter = response.Headers.RetryAfter?.Delta;
+                ResetConnections();
+                _browserUntil = DateTimeOffset.UtcNow.AddMinutes(10);
+                var challenged = await FetchInBrowserAsync(url, label, code, parse, cancellationToken);
+                if (challenged is not null) return challenged;
+                logger.LogWarning(
+                    "LinkedIn page {Label} answered HTTP {Code}{RetryAfter}",
+                    label,
+                    code,
+                    retryAfter is null ? "" : $" (retry after {retryAfter.Value.TotalSeconds:0} s)");
+                return new LinkedInPageResult(LinkedInPageStatus.RateLimited, null, $"HTTP {code}", retryAfter);
             }
             if (response.StatusCode == HttpStatusCode.NotFound) return new LinkedInPageResult(LinkedInPageStatus.NotFound, null, "HTTP 404");
             if (!response.IsSuccessStatusCode)
             {
+                // LinkedIn rejects direct HttpClient calls with 403 from its bot wall; the
+                // automation browser loads the same public page.
+                var viaBrowser = await FetchInBrowserAsync(url, label, code, parse, cancellationToken);
+                if (viaBrowser is not null) return viaBrowser;
                 logger.LogWarning("LinkedIn page {Label} answered HTTP {Code}", label, code);
                 return new LinkedInPageResult(LinkedInPageStatus.Failed, null, $"HTTP {code}");
             }
@@ -123,6 +237,8 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
                 logger.LogDebug("LinkedIn page {Label} had no readable details", label);
                 return new LinkedInPageResult(LinkedInPageStatus.NotFound, null, "The page had no readable details.");
             }
+            // The plain client is working again: stop going through the browser first.
+            _browserUntil = DateTimeOffset.MinValue;
             return new LinkedInPageResult(LinkedInPageStatus.Ok, data);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -131,22 +247,47 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
         }
         catch (OperationCanceledException)
         {
+            logger.LogDebug("LinkedIn page {Label} timed out", label);
             return new LinkedInPageResult(LinkedInPageStatus.Failed, null, "The request timed out.");
         }
         catch (HttpRequestException error)
         {
+            logger.LogDebug("LinkedIn page {Label} request failed: {Error}", label, error.Message);
             return new LinkedInPageResult(LinkedInPageStatus.Failed, null, error.Message);
         }
     }
 
-    /// <summary>Reads logo, description and job criteria out of a LinkedIn job page.</summary>
+    private async Task<LinkedInPageResult?> FetchInBrowserAsync(
+        string url,
+        string label,
+        int code,
+        Func<string, LinkedInPageData?> parse,
+        CancellationToken cancellationToken)
+    {
+        if (browser is null) return null;
+        logger.LogInformation("LinkedIn page {Label} answered HTTP {Code}; reading it in the automation browser", label, code);
+        var html = await browser.FetchHtmlAsync(url, cancellationToken);
+        if (string.IsNullOrWhiteSpace(html)) return null;
+        var data = parse(html);
+        return data is null
+            ? new LinkedInPageResult(LinkedInPageStatus.NotFound, null, "The page had no readable details.")
+            : new LinkedInPageResult(LinkedInPageStatus.Ok, data);
+    }
+
+    /// <summary>Reads logo, description, criteria, posting age and applicant count out of a LinkedIn job page.</summary>
     public static LinkedInPageData? Parse(string? html)
     {
         if (string.IsNullOrWhiteSpace(html)) return null;
         var logo = ParseLogo(html);
         var description = ParseDescription(html);
         var criteria = ParseCriteria(html);
-        if (logo is null && description is null && criteria.Count == 0) return null;
+        var postedText = ParsePostedText(html);
+        var applicantsText = ParseApplicantsText(html);
+        var listingType = ParseListingType(html);
+        var workMode = ParseWorkMode(html, description);
+        var easyApply = ParseEasyApply(html);
+        if (logo is null && description is null && criteria.Count == 0 && postedText is null &&
+            applicantsText is null && listingType is null && workMode is null) return null;
         criteria.TryGetValue("seniority level", out var level);
         criteria.TryGetValue("employment type", out var employment);
         criteria.TryGetValue("job function", out var function);
@@ -158,7 +299,94 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
             MapJobType(employment),
             function?.ToLowerInvariant(),
             industries,
-            ParseCompanyUrl(html));
+            ParseCompanyUrl(html),
+            postedText,
+            applicantsText,
+            ParseApplicantCount(applicantsText),
+            listingType,
+            workMode,
+            EasyApply: easyApply);
+    }
+
+    /// <summary>
+    /// Reads the apply button of the public job page: LinkedIn shows "Easy Apply" for postings
+    /// applied to on LinkedIn and an offsite apply link for postings on the employer's site.
+    /// </summary>
+    public static bool? ParseEasyApply(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return null;
+        if (html.Contains("apply-link-onsite", StringComparison.OrdinalIgnoreCase) ||
+            html.Contains("apply-button__onsite-apply-icon", StringComparison.OrdinalIgnoreCase) ||
+            html.Contains("Easy Apply", StringComparison.OrdinalIgnoreCase)) return true;
+        if (html.Contains("apply-link-offsite", StringComparison.OrdinalIgnoreCase) ||
+            html.Contains("apply-button__offsite-apply-icon", StringComparison.OrdinalIgnoreCase)) return false;
+        return null;
+    }
+
+    /// <summary>Reads the relative age shown at the top of the page, for example "2 weeks ago".</summary>
+    private static string? ParsePostedText(string html)
+    {
+        var match = PostedTimeText().Match(html);
+        if (!match.Success) return null;
+        return Trim(WebUtility.HtmlDecode(Tags().Replace(match.Groups[1].Value, " ")));
+    }
+
+    /// <summary>Reads the applicant caption, for example "136 applicants" or "Over 100 people clicked apply".</summary>
+    private static string? ParseApplicantsText(string html)
+    {
+        var match = ApplicantsCaption().Match(html);
+        if (!match.Success) return null;
+        return Trim(WebUtility.HtmlDecode(Tags().Replace(match.Groups[1].Value, " ")));
+    }
+
+    /// <summary>Reads "136 applicants" or "Over 100 people clicked apply" into a number.</summary>
+    public static int? ParseApplicantCount(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var match = ApplicantNumber().Match(text);
+        if (!match.Success) return null;
+        var digits = match.Groups[1].Value.Replace(",", "").Replace(".", "").Trim();
+        return int.TryParse(digits, out var value) ? value : null;
+    }
+
+    private static string? ParseListingType(string html)
+    {
+        var end = html.IndexOf("description__text", StringComparison.OrdinalIgnoreCase);
+        var top = end > 0 ? html[..end] : html[..Math.Min(html.Length, 40000)];
+        if (top.Contains("Promoted by hirer", StringComparison.OrdinalIgnoreCase) ||
+            top.Contains("topcard__flavor--promoted", StringComparison.OrdinalIgnoreCase))
+            return "promoted";
+        foreach (Match match in MetadataSpan().Matches(top))
+        {
+            var text = WebUtility.HtmlDecode(Tags().Replace(match.Groups[1].Value, " "));
+            if (text.Contains("promoted", StringComparison.OrdinalIgnoreCase)) return "promoted";
+            if (text.Contains("sponsored", StringComparison.OrdinalIgnoreCase)) return "sponsored";
+        }
+        return null;
+    }
+
+    private static string? ParseWorkMode(string html, string? description)
+    {
+        var match = TopcardLocation().Match(html);
+        if (match.Success)
+        {
+            var text = WebUtility.HtmlDecode(Tags().Replace(match.Groups[1].Value, " "));
+            var explicitMode = MatchWorkMode(text);
+            if (explicitMode is not null) return explicitMode;
+        }
+        // The public job page has no workplace-type chip; the posting text is where German roles
+        // usually state "hybrid". Remote/on-site stay unguess unless the page states them.
+        if (!string.IsNullOrWhiteSpace(description) && HybridWord().IsMatch(description)) return "hybrid";
+        return null;
+    }
+
+    private static string? MatchWorkMode(string text)
+    {
+        if (text.Contains("hybrid", StringComparison.OrdinalIgnoreCase)) return "hybrid";
+        if (text.Contains("remote", StringComparison.OrdinalIgnoreCase)) return "remote";
+        if (text.Contains("on-site", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("onsite", StringComparison.OrdinalIgnoreCase)) return "onsite";
+        return null;
     }
 
     /// <summary>Reads the company page link the job page points at.</summary>
@@ -271,18 +499,37 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
         return null;
     }
 
-    /// <summary>Converts the job description HTML to readable plain text.</summary>
+    /// <summary>
+    /// Converts the job description HTML to readable plain text that keeps the posting's
+    /// structure, like the LinkedIn page shows it: standalone bold lines and headings become
+    /// "## " lines, inline bold becomes **text**, list items become "• " lines and blocks are
+    /// separated by a blank line.
+    /// </summary>
     public static string HtmlToText(string html)
     {
         if (string.IsNullOrWhiteSpace(html)) return "";
         var text = html;
+        text = BreakPair().Replace(text, "\n\n");
         text = BreakTag().Replace(text, "\n");
-        text = ListItemTag().Replace(text, "• ");
+        text = ListItemTag().Replace(text, "\n• ");
+        text = ListItemClose().Replace(text, "\n");
+        text = ListClose().Replace(text, "\n");
+        text = ParagraphClose().Replace(text, "\n\n");
+        text = ParagraphOpen().Replace(text, "\n");
+        text = HeadingOpen().Replace(text, "\n## ");
+        text = HeadingClose().Replace(text, "\n\n");
+        text = BoldOpen().Replace(text, "\u0001");
+        text = BoldClose().Replace(text, "\u0002");
         text = ClosingBlockTag().Replace(text, "\n");
         text = Tags().Replace(text, " ");
         text = WebUtility.HtmlDecode(text).Replace('\u00a0', ' ');
+        // A bold span standing on its own line is how LinkedIn marks section headings.
+        text = BoldHeadingSpan().Replace(text, match => "\n## " + Whitespace().Replace(match.Groups["t"].Value, " ").Trim() + "\n");
+        text = BoldSpan().Replace(text, "**$1**");
+        text = BoldMarker().Replace(text, "");
         var builder = new StringBuilder(text.Length);
         var blank = 0;
+        var previous = "";
         foreach (var rawLine in text.Split('\n'))
         {
             var line = Spaces().Replace(rawLine, " ").Trim();
@@ -293,7 +540,13 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
                 builder.Append('\n');
                 continue;
             }
+            // Bullet items belong to one list even when the page splits them across paragraphs.
+            var bullet = line.StartsWith("• ", StringComparison.Ordinal);
+            if (blank > 0 && bullet && previous.StartsWith("• ", StringComparison.Ordinal) &&
+                builder.Length >= 2 && builder[^1] == '\n' && builder[^2] == '\n')
+                builder.Length--;
             blank = 0;
+            previous = line;
             builder.Append(line).Append('\n');
         }
         return builder.ToString().Trim('\n');
@@ -328,7 +581,27 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
         @"<h3[^>]*description__job-criteria-subheader[^>]*>(.*?)</h3>\s*<span[^>]*>(.*?)</span>",
         RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex CriteriaItem();
+    [GeneratedRegex(@"<span[^>]*class=""[^""]*posted-time-ago__text[^""]*""[^>]*>(.*?)</span>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex PostedTimeText();
 
+    [GeneratedRegex(@"<(?:figcaption|span|div)[^>]*class=""[^""]*num-applicants__caption[^""]*""[^>]*>(.*?)</(?:figcaption|span|div)>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex ApplicantsCaption();
+
+    [GeneratedRegex(@"(?:over|under)?\s*([\d][\d.,]*)\s*(?:applicants|people)", RegexOptions.IgnoreCase)]
+    private static partial Regex ApplicantNumber();
+
+    [GeneratedRegex(@"<span[^>]*class=""[^""]*topcard__flavor--bullet[^""]*""[^>]*>(.*?)</span>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex TopcardLocation();
+
+    [GeneratedRegex(@"<span[^>]*class=""[^""]*topcard__flavor--metadata[^""]*""[^>]*>(.*?)</span>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex MetadataSpan();
+
+    [GeneratedRegex(@"\bhybrid(?:e[rs]?|es)?\s+(?:work|works|working|workplace|office|model|modell|role|position|setup|set-up|arbeiten|arbeitsmodell|arrangement)\b|\b(?:work|working|office|model|modell)\s+(?:is\s+|can\s+be\s+)?hybrid\b", RegexOptions.IgnoreCase)]
+    private static partial Regex HybridWord();
     [GeneratedRegex(@"<br\s*/?>", RegexOptions.IgnoreCase)]
     private static partial Regex BreakTag();
 
@@ -338,29 +611,96 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
     [GeneratedRegex(@"</(p|div|li|ul|ol|h[1-6]|tr|section)>", RegexOptions.IgnoreCase)]
     private static partial Regex ClosingBlockTag();
 
+    [GeneratedRegex(@"<br\s*/?>\s*<br\s*/?>", RegexOptions.IgnoreCase)]
+    private static partial Regex BreakPair();
+
+    [GeneratedRegex(@"</li\s*>", RegexOptions.IgnoreCase)]
+    private static partial Regex ListItemClose();
+
+    [GeneratedRegex(@"</(?:ul|ol)\s*>", RegexOptions.IgnoreCase)]
+    private static partial Regex ListClose();
+
+    [GeneratedRegex(@"</p\s*>", RegexOptions.IgnoreCase)]
+    private static partial Regex ParagraphClose();
+
+    [GeneratedRegex(@"<p(?:\s[^>]*)?>", RegexOptions.IgnoreCase)]
+    private static partial Regex ParagraphOpen();
+
+    [GeneratedRegex(@"<h[1-6](?:\s[^>]*)?>", RegexOptions.IgnoreCase)]
+    private static partial Regex HeadingOpen();
+
+    [GeneratedRegex(@"</h[1-6]\s*>", RegexOptions.IgnoreCase)]
+    private static partial Regex HeadingClose();
+
+    [GeneratedRegex(@"<(?:strong|b)(?:\s[^>]*)?>", RegexOptions.IgnoreCase)]
+    private static partial Regex BoldOpen();
+
+    [GeneratedRegex(@"</(?:strong|b)\s*>", RegexOptions.IgnoreCase)]
+    private static partial Regex BoldClose();
+
+    [GeneratedRegex(@"(?:(?<=\n)|\A)[ \t]*\u0001(?<t>[^\u0002]+)\u0002[ \t]*(?=\n|\z)", RegexOptions.Singleline)]
+    private static partial Regex BoldHeadingSpan();
+
+    [GeneratedRegex(@"\u0001([^\u0002\n]+)\u0002")]
+    private static partial Regex BoldSpan();
+
+    [GeneratedRegex(@"[\u0001\u0002]")]
+    private static partial Regex BoldMarker();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex Whitespace();
+
     [GeneratedRegex(@"<[^>]+>")]
     private static partial Regex Tags();
 
     [GeneratedRegex(@"[ \t]+")]
     private static partial Regex Spaces();
+
+    [GeneratedRegex("href=\"([^\"]*trk=about_website[^\"]*)\"")]
+    private static partial Regex WebsiteLink();
 }
 
 /// <summary>Copies facts read from a LinkedIn job page onto a stored listing.</summary>
 public static class LinkedInPageMapping
 {
+    /// <summary>
+    /// True when a description keeps the posting's structure (paragraph breaks, headings or
+    /// bullet lines). LinkedIn descriptions can arrive as one run-on text, so this tells
+    /// a structured LinkedIn page read apart from a flattened record.
+    /// </summary>
+    public static bool LooksStructured(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && (text.Contains('\n') || text.Contains('•'));
+
     public static void Apply(Listing listing, LinkedInPageData data, bool includeDescription)
     {
         if (!string.IsNullOrWhiteSpace(data.CompanyLogo)) listing.CompanyLogo = data.CompanyLogo;
         if (!string.IsNullOrWhiteSpace(data.CompanyUrl) && string.IsNullOrWhiteSpace(listing.CompanyUrl))
             listing.CompanyUrl = data.CompanyUrl;
-        if (includeDescription && string.IsNullOrWhiteSpace(listing.Description) && !string.IsNullOrWhiteSpace(data.Description))
+        if (includeDescription && !string.IsNullOrWhiteSpace(data.Description) &&
+            (string.IsNullOrWhiteSpace(listing.Description) ||
+             (!LooksStructured(listing.Description) && LooksStructured(data.Description))))
             listing.Description = data.Description;
         if (!string.IsNullOrWhiteSpace(data.JobLevel) && string.IsNullOrWhiteSpace(listing.JobLevel))
             listing.JobLevel = data.JobLevel;
         if (!string.IsNullOrWhiteSpace(data.JobType) && string.IsNullOrWhiteSpace(listing.JobType))
             listing.JobType = data.JobType;
+        if (!string.IsNullOrWhiteSpace(data.JobFunction) && string.IsNullOrWhiteSpace(listing.JobFunction))
+            listing.JobFunction = data.JobFunction;
         if (!string.IsNullOrWhiteSpace(data.CompanyIndustry) && string.IsNullOrWhiteSpace(listing.CompanyIndustry))
             listing.CompanyIndustry = data.CompanyIndustry;
+        if (!string.IsNullOrWhiteSpace(data.PostedText) && string.IsNullOrWhiteSpace(listing.PostedText))
+            listing.PostedText = data.PostedText;
+        if (!string.IsNullOrWhiteSpace(data.ApplicantsText))
+        {
+            // Applicant counts grow over time, so a newer page read replaces the old caption.
+            listing.ApplicantsText = data.ApplicantsText;
+            listing.ApplicantsCount = data.ApplicantsCount;
+        }
+        if (!string.IsNullOrWhiteSpace(data.ListingType) && string.IsNullOrWhiteSpace(listing.ListingType))
+            listing.ListingType = data.ListingType;
+        if (!string.IsNullOrWhiteSpace(data.WorkFromHomeType) && string.IsNullOrWhiteSpace(listing.WorkFromHomeType))
+            listing.WorkFromHomeType = data.WorkFromHomeType;
+        if (data.EasyApply is not null) listing.EasyApply = data.EasyApply;
         listing.RawJson = MergeRawJson(listing.RawJson, data);
     }
 
@@ -388,6 +728,10 @@ public static class LinkedInPageMapping
         SetIfMissing(root, "job_level", data.JobLevel);
         SetIfMissing(root, "job_function", data.JobFunction);
         SetIfMissing(root, "company_industry", data.CompanyIndustry);
+        SetIfMissing(root, "posted_text", data.PostedText);
+        SetIfMissing(root, "applicants_text", data.ApplicantsText);
+        SetIfMissing(root, "listing_type", data.ListingType);
+        SetIfMissing(root, "work_from_home_type", data.WorkFromHomeType);
         return root.ToJsonString();
     }
 

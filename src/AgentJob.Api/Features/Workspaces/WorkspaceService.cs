@@ -86,7 +86,9 @@ public sealed class WorkspaceService(
             workspace.LastScanAt, workspace.NextScanAt, workspace.CreatedAt, workspace.UpdatedAt,
             ToStats(rows, profile.MinScore),
             active is null ? null : DtoMapper.MapRun(active),
-            last is null ? null : DtoMapper.MapRun(last));
+            last is null ? null : DtoMapper.MapRun(last),
+            workspace.ResumeText,
+            scans.IsPolishing(id));
     }
 
     public async Task<WorkspaceDetailDto> CreateAsync(CreateWorkspaceRequest request, CancellationToken cancellationToken = default)
@@ -105,6 +107,7 @@ public sealed class WorkspaceService(
             Goal = goal,
             ProfileJson = WorkspaceJson.Write(NormalizeProfile(request.Profile)),
             SourceOptionsJson = WorkspaceJson.Write((request.SourceOptions ?? new SourceOptions()).Normalized()),
+            ResumeText = WorkspaceResume.Clean(request.ResumeText),
             IntervalMinutes = interval,
             ScheduleEnabled = false,
             CreatedAt = now,
@@ -137,6 +140,13 @@ public sealed class WorkspaceService(
             if (stored != workspace.Goal) searchChanged = true;
             workspace.Goal = stored;
         }
+        if (request.ResumeText is not null)
+        {
+            // The text resume drives AI drafts, search planning and scoring, so a change re-ranks the feed.
+            var resumeText = WorkspaceResume.Clean(request.ResumeText);
+            if (resumeText != workspace.ResumeText) searchChanged = true;
+            workspace.ResumeText = resumeText;
+        }
 
         var profileChanged = false;
         if (request.Profile is not null)
@@ -164,7 +174,8 @@ public sealed class WorkspaceService(
         workspace.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
 
-        if (profileChanged)
+        // Keywords, description and the exclude boxes all shape the score, so saving them re-ranks the feed.
+        if (profileChanged || searchChanged)
         {
             var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
             await ListingMapping.RescoreAsync(db, workspace, scorer, today, time.GetUtcNow(), cancellationToken);

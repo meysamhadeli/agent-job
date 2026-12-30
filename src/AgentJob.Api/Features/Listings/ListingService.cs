@@ -22,7 +22,12 @@ public sealed record ListingQuery
 
 public sealed record ExportFile(string FileName, string ContentType, string Content);
 
-public sealed class ListingService(IDbContextFactory<AgentJobDb> dbFactory, TimeProvider time)
+public sealed class ListingService(
+    IDbContextFactory<AgentJobDb> dbFactory,
+    TimeProvider time,
+    LinkedInJobPageClient? linkedInPages = null,
+    DescriptionHealService? descriptions = null,
+    ApplyUrlResolver? applyUrls = null)
 {
     private const int MaxCoverLetterLength = 20000;
 
@@ -215,6 +220,68 @@ public sealed class ListingService(IDbContextFactory<AgentJobDb> dbFactory, Time
         return DtoMapper.MapDetail(listing);
     }
 
+    /// <summary>
+    /// Reads the public LinkedIn job page again and applies what it shows: structured description,
+    /// applicant count, posting age, criteria and logo. Used by the reader's refresh button for
+    /// listings whose description arrived flattened from the board record. Listings from
+    /// other boards take the structured posting text from their application page instead.
+    /// </summary>
+    public async Task<ListingDetailDto> RefreshDetailsAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var listing = await db.Listings.FirstOrDefaultAsync(l => l.Id == id, cancellationToken)
+            ?? throw new NotFoundException("Listing not found.");
+        var jobId = LinkedInJobPageClient.JobIdFrom(listing);
+        if (jobId is null || linkedInPages is null)
+        {
+            var text = descriptions is null ? null : await descriptions.ReadAsync(listing, cancellationToken);
+            if (text is null)
+                throw new ValidationProblemException("This listing has no readable posting page.");
+            listing.Description = text;
+            await db.SaveChangesAsync(cancellationToken);
+            return DtoMapper.MapDetail(listing);
+        }
+        var result = await linkedInPages.FetchAsync(jobId, cancellationToken);
+        if (result.Status != LinkedInPageStatus.Ok || result.Data is null)
+        {
+            var reason = result.Status switch
+            {
+                LinkedInPageStatus.RateLimited => "LinkedIn is rate limiting page reads right now. Try again in a few minutes.",
+                LinkedInPageStatus.NotFound => "LinkedIn did not return a readable page for this listing.",
+                _ => "The LinkedIn page could not be read: " + (result.Error ?? "unknown error"),
+            };
+            throw new ValidationProblemException(reason);
+        }
+        LinkedInPageMapping.Apply(listing, result.Data, includeDescription: true);
+        await db.SaveChangesAsync(cancellationToken);
+        return DtoMapper.MapDetail(listing);
+    }
+
+    /// <summary>
+    /// The page the Apply button opens for a listing: the employer's own posting when it is known,
+    /// otherwise it is looked up once on the employer website and stored. Falls back to the board
+    /// link when no employer page can be found.
+    /// </summary>
+    public async Task<string> ResolveApplyUrlAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var listing = await db.Listings.FirstOrDefaultAsync(l => l.Id == id, cancellationToken)
+            ?? throw new NotFoundException("Listing not found.");
+        if (!string.IsNullOrWhiteSpace(listing.DirectUrl)) return listing.DirectUrl;
+        if (applyUrls is not null && CompanyWebsiteLogoClient.ApplyPageFor(listing) is null)
+        {
+            // The user is asking for this posting right now, so an earlier pass that found
+            // nothing does not count as final.
+            listing.ApplyUrlCheckedAt = null;
+            // A lookup for an apply click has to answer quickly, so it gets a small budget; the
+            // search step needs a browser page load, so the window holds a few seconds more.
+            var budget = new LookupBudget(20, TimeSpan.FromSeconds(25), time);
+            await applyUrls.FillAsync([listing], budget, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        return string.IsNullOrWhiteSpace(listing.DirectUrl) ? listing.JobUrl : listing.DirectUrl;
+    }
+
     public async Task<ListingDetailDto> UpdateAsync(Guid id, UpdateListingRequest request, CancellationToken cancellationToken = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -286,7 +353,7 @@ public sealed class ListingService(IDbContextFactory<AgentJobDb> dbFactory, Time
         if (workspace is null) return;
         var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
         var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
-        listing.CoverLetter = CoverLetterGenerator.Generate(listing, workspace, profile, workspace.CvText, today);
+        listing.CoverLetter = CoverLetterGenerator.Generate(listing, workspace, profile, WorkspaceResume.ForAi(workspace), today);
         listing.CoverLetterUpdatedAt = time.GetUtcNow();
     }
 

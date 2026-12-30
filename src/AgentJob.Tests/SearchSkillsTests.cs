@@ -14,11 +14,11 @@ public class SearchSkillsTests
         Assert.Equal("generic", names[0]);
         Assert.Contains("linkedin", names);
         Assert.Contains("indeed", names);
-        Assert.Contains("glassdoor", names);
-        Assert.Contains("zip_recruiter", names);
+        Assert.Contains("xing", names);
+        Assert.DoesNotContain("zip_recruiter", names);
         Assert.Contains("regional", names);
         Assert.DoesNotContain("stepstone", names);
-        Assert.DoesNotContain("xing", names);
+        Assert.DoesNotContain("glassdoor", names);
         Assert.All(defaults, skill => Assert.False(string.IsNullOrWhiteSpace(skill.Guidance)));
         var allowed = SourceOptions.BoardsAllowed.ToHashSet(StringComparer.OrdinalIgnoreCase);
         Assert.All(defaults, skill => Assert.All(skill.Boards, board => Assert.Contains(board, allowed)));
@@ -27,14 +27,14 @@ public class SearchSkillsTests
     [Fact]
     public void Skill_markdown_round_trips_through_the_parser()
     {
-        var skill = new SearchSkill("glassdoor", "Glassdoor (via JobSpy)", ["glassdoor"], "Use German job titles.");
+        var skill = new SearchSkill("xing", "Xing", ["xing"], "Use German job titles.");
 
         var parsed = SearchSkills.ParseFile(SearchSkills.ToSkillMarkdown(skill));
 
         Assert.NotNull(parsed);
         Assert.Equal(skill.Name, parsed!.Name);
         Assert.Equal(skill.Label, parsed.Label);
-        Assert.Equal(["glassdoor"], parsed.Boards);
+        Assert.Equal(["xing"], parsed.Boards);
         Assert.Equal(skill.Guidance, parsed.Guidance);
     }
 
@@ -50,10 +50,10 @@ public class SearchSkillsTests
     [Fact]
     public void Skill_matches_only_its_own_boards()
     {
-        var skill = new SearchSkill("glassdoor", "Glassdoor (via JobSpy)", ["glassdoor"], "US board.");
+        var skill = new SearchSkill("xing", "Xing", ["xing"], "German board.");
 
-        Assert.True(skill.AppliesTo("glassdoor"));
-        Assert.True(skill.AppliesTo("GLASSDOOR"));
+        Assert.True(skill.AppliesTo("xing"));
+        Assert.True(skill.AppliesTo("XING"));
         Assert.False(skill.AppliesTo("linkedin"));
         Assert.True(new SearchSkill("generic", "Generic", [], "Shared.").AppliesTo("anything"));
     }
@@ -68,12 +68,12 @@ public class SearchSkillsTests
             var files = Directory.GetFiles(Path.Combine(folder, "search-skills"), "*.md").Select(Path.GetFileName).ToList();
             Assert.Contains("generic.md", files);
             Assert.Contains("linkedin.md", files);
+            Assert.Contains("xing.md", files);
             Assert.DoesNotContain("stepstone.md", files);
-            Assert.DoesNotContain("xing.md", files);
 
             var context = SearchSkills.Resolve(["linkedin"]);
             Assert.Contains("Generic job search", context);
-            Assert.Contains("LinkedIn (via JobSpy)", context);
+            Assert.Contains("LinkedIn", context);
             Assert.DoesNotContain("StepStone", context);
             Assert.Equal(["generic", "linkedin"], SearchSkills.ResolveNames(["linkedin"]));
 

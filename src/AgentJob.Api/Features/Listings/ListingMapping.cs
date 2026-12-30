@@ -4,14 +4,14 @@ using AgentJob.Api.Data;
 using AgentJob.Api.Features.Profiles;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Scoring;
-using AgentJob.Api.JobSpy;
+using AgentJob.Api.Crawler;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Listings;
 
 public static class ListingMapping
 {
-    public static string ExternalId(JobSpyJob job, string source)
+    public static string ExternalId(CrawlerJob job, string source)
     {
         if (!string.IsNullOrWhiteSpace(job.Id)) return Trim(job.Id, 200);
         if (!string.IsNullOrWhiteSpace(job.JobUrl)) return Trim($"{source}:{job.JobUrl.Trim()}", 400);
@@ -167,9 +167,24 @@ public static class ListingMapping
         if (string.IsNullOrWhiteSpace(keeper.CompanyLogo)) keeper.CompanyLogo = duplicate.CompanyLogo;
         if (string.IsNullOrWhiteSpace(keeper.Description)) keeper.Description = duplicate.Description;
         if (string.IsNullOrWhiteSpace(keeper.CompanyUrl)) keeper.CompanyUrl = duplicate.CompanyUrl;
+        if (string.IsNullOrWhiteSpace(keeper.CompanyUrlDirect)) keeper.CompanyUrlDirect = duplicate.CompanyUrlDirect;
         if (string.IsNullOrWhiteSpace(keeper.CompanyIndustry)) keeper.CompanyIndustry = duplicate.CompanyIndustry;
+        if (string.IsNullOrWhiteSpace(keeper.CompanyAddresses)) keeper.CompanyAddresses = duplicate.CompanyAddresses;
+        if (string.IsNullOrWhiteSpace(keeper.CompanyNumEmployees)) keeper.CompanyNumEmployees = duplicate.CompanyNumEmployees;
+        if (string.IsNullOrWhiteSpace(keeper.CompanyRevenue)) keeper.CompanyRevenue = duplicate.CompanyRevenue;
+        if (string.IsNullOrWhiteSpace(keeper.CompanyDescription)) keeper.CompanyDescription = duplicate.CompanyDescription;
+        if (keeper.CompanyRating is null) keeper.CompanyRating = duplicate.CompanyRating;
+        if (keeper.CompanyReviewsCount is null) keeper.CompanyReviewsCount = duplicate.CompanyReviewsCount;
         if (string.IsNullOrWhiteSpace(keeper.JobLevel)) keeper.JobLevel = duplicate.JobLevel;
         if (string.IsNullOrWhiteSpace(keeper.JobType)) keeper.JobType = duplicate.JobType;
+        if (string.IsNullOrWhiteSpace(keeper.JobFunction)) keeper.JobFunction = duplicate.JobFunction;
+        if (string.IsNullOrWhiteSpace(keeper.ExperienceRange)) keeper.ExperienceRange = duplicate.ExperienceRange;
+        if (string.IsNullOrWhiteSpace(keeper.ListingType)) keeper.ListingType = duplicate.ListingType;
+        if (string.IsNullOrWhiteSpace(keeper.PostedText)) keeper.PostedText = duplicate.PostedText;
+        if (string.IsNullOrWhiteSpace(keeper.ApplicantsText)) keeper.ApplicantsText = duplicate.ApplicantsText;
+        if (keeper.ApplicantsCount is null) keeper.ApplicantsCount = duplicate.ApplicantsCount;
+        if (keeper.VacancyCount is null) keeper.VacancyCount = duplicate.VacancyCount;
+        if (keeper.EasyApply is null) keeper.EasyApply = duplicate.EasyApply;
         if (string.IsNullOrWhiteSpace(keeper.WorkFromHomeType)) keeper.WorkFromHomeType = duplicate.WorkFromHomeType;
         if (string.IsNullOrWhiteSpace(keeper.DirectUrl)) keeper.DirectUrl = duplicate.DirectUrl;
         if (string.IsNullOrWhiteSpace(keeper.Location)) keeper.Location = duplicate.Location;
@@ -263,7 +278,7 @@ public static class ListingMapping
     }
 
     /// <summary>Copies the fields of a job preview or detail record onto a listing.</summary>
-    public static void Apply(Listing listing, JobSpyJob job)
+    public static void Apply(Listing listing, CrawlerJob job)
     {
         if (!string.IsNullOrWhiteSpace(job.Title)) listing.Title = job.Title.Trim();
         if (!string.IsNullOrWhiteSpace(job.Company)) listing.Company = job.Company.Trim();
@@ -273,6 +288,11 @@ public static class ListingMapping
         if (job.DatePosted is not null) listing.PostedDate = job.DatePosted;
         if (job.JobType is not null) listing.JobType = job.JobType;
         if (job.JobLevel is not null) listing.JobLevel = job.JobLevel;
+        if (job.JobFunction is not null) listing.JobFunction = job.JobFunction;
+        if (job.ExperienceRange is not null) listing.ExperienceRange = job.ExperienceRange;
+        if (job.ListingType is not null) listing.ListingType = job.ListingType.Trim().ToLowerInvariant();
+        if (job.VacancyCount is not null) listing.VacancyCount = job.VacancyCount;
+        if (job.EasyApply is not null) listing.EasyApply = job.EasyApply;
         if (job.WorkFromHomeType is not null) listing.WorkFromHomeType = job.WorkFromHomeType;
         if (job.IsRemote) listing.IsRemote = true;
         if (job.SalaryMin is not null) listing.SalaryMin = job.SalaryMin;
@@ -284,14 +304,21 @@ public static class ListingMapping
         if (job.Emails is not null) listing.Emails = job.Emails;
         if (job.Skills is not null) listing.Skills = job.Skills;
         if (job.CompanyUrl is not null) listing.CompanyUrl = job.CompanyUrl;
+        if (job.CompanyUrlDirect is not null) listing.CompanyUrlDirect = job.CompanyUrlDirect;
         if (job.CompanyIndustry is not null) listing.CompanyIndustry = job.CompanyIndustry;
         if (job.CompanyLogo is not null) listing.CompanyLogo = job.CompanyLogo;
+        if (job.CompanyAddresses is not null) listing.CompanyAddresses = job.CompanyAddresses;
+        if (job.CompanyNumEmployees is not null) listing.CompanyNumEmployees = job.CompanyNumEmployees;
+        if (job.CompanyRevenue is not null) listing.CompanyRevenue = job.CompanyRevenue;
+        if (job.CompanyDescription is not null) listing.CompanyDescription = job.CompanyDescription;
+        if (job.CompanyRating is not null) listing.CompanyRating = job.CompanyRating;
+        if (job.CompanyReviewsCount is not null) listing.CompanyReviewsCount = job.CompanyReviewsCount;
         if (!string.IsNullOrWhiteSpace(job.RawJson) && job.RawJson != "{}")
             listing.RawJson = MergeRawJson(listing.RawJson, job.RawJson);
     }
 
     /// <summary>
-    /// Merges an incoming JobSpy record into the stored raw JSON instead of replacing it. A
+    /// Merges an incoming board record into the stored raw JSON instead of replacing it. A
     /// search preview carries only a handful of fields; replacing with it would erase the
     /// description, company rating, logo or industry learned earlier from the full record.
     /// </summary>
@@ -363,8 +390,9 @@ public static class ListingMapping
     {
         var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
         var options = WorkspaceJson.ReadSourceOptions(workspace.SourceOptionsJson);
-        var keywords = SearchQueryPlanner.ResolveKeywords(workspace.Goal, options.Terms, profile.Roles);
-        var context = new ScoreContext(ResumeText: workspace.CvText, Keywords: keywords);
+        // Same intent the scan searches: the typed keywords plus the ones in the description.
+        var keywords = SearchQueryPlanner.IntentKeywords(workspace.Goal, options.Terms, profile.Roles, options.Description);
+        var context = new ScoreContext(ResumeText: WorkspaceResume.ForAi(workspace), Keywords: keywords);
         var listings = await db.Listings.Where(l => l.WorkspaceId == workspace.Id).ToListAsync(cancellationToken);
         foreach (var listing in listings)
         {

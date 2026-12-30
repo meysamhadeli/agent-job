@@ -26,7 +26,7 @@ function toneFor(company: string): string {
   return TONES[hash % TONES.length];
 }
 
-/** Company logo from JobSpy when the board provides one, otherwise a colour-coded monogram tile. */
+/** Company logo from the board when it provides one, otherwise a colour-coded monogram tile. */
 export default function ListingAvatar({ logo, company, size = 'sm' }: Props) {
   const [failed, setFailed] = useState(false);
 

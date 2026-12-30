@@ -7,7 +7,13 @@ using AgentJob.Api.Features.Scoring;
 
 namespace AgentJob.Api.Features;
 
-public sealed record ScanIssueDto(string Severity, string? Board, string? Term, string Message);
+public sealed record ScanIssueDto(
+    string Severity,
+    string? Board,
+    string? Term,
+    string Message,
+    DateTimeOffset? RetryAt = null,
+    int? RetrySeconds = null);
 
 public sealed record ScoreLineDto(string Key, string Label, int Weight, double Ratio, string? Note);
 
@@ -90,7 +96,13 @@ public sealed record ListingSummaryDto(
     bool HasDescription,
     bool HasCoverLetter,
     DateTimeOffset FirstSeenAt,
-    DateTimeOffset LastSeenAt);
+    DateTimeOffset LastSeenAt,
+    string? WorkFromHomeType,
+    string? PostedText,
+    string? ApplicantsText,
+    int? ApplicantsCount,
+    string? ListingType,
+    bool? EasyApply = null);
 
 public sealed record ListingDetailDto(
     Guid Id,
@@ -144,7 +156,13 @@ public sealed record ListingDetailDto(
     DateTimeOffset? CoverLetterUpdatedAt,
     DateTimeOffset FirstSeenAt,
     DateTimeOffset LastSeenAt,
-    Guid? FirstRunId);
+    Guid? FirstRunId,
+    string? PostedText,
+    string? ApplicantsText,
+    int? ApplicantsCount,
+    int? VacancyCount,
+    string? ListingType,
+    bool? EasyApply = null);
 
 public sealed record ListingPageDto(IReadOnlyList<ListingSummaryDto> Items, int Total, ListingCountsDto Counts, ApplicationStateCountsDto ApplicationCounts);
 
@@ -195,7 +213,9 @@ public sealed record WorkspaceDetailDto(
     DateTimeOffset UpdatedAt,
     ListingStatsDto Stats,
     ScanRunDto? ActiveRun,
-    ScanRunDto? LastRun);
+    ScanRunDto? LastRun,
+    string ResumeText = "",
+    bool Polishing = false);
 
 public sealed record CreateWorkspaceRequest(
     string? Title,
@@ -203,7 +223,8 @@ public sealed record CreateWorkspaceRequest(
     SearchProfile? Profile,
     SourceOptions? SourceOptions,
     int? IntervalMinutes,
-    bool? ScheduleEnabled);
+    bool? ScheduleEnabled,
+    string? ResumeText = null);
 
 public sealed record UpdateWorkspaceRequest(
     string? Title,
@@ -211,7 +232,8 @@ public sealed record UpdateWorkspaceRequest(
     SearchProfile? Profile,
     SourceOptions? SourceOptions,
     int? IntervalMinutes,
-    bool? ScheduleEnabled);
+    bool? ScheduleEnabled,
+    string? ResumeText = null);
 
 public sealed record UpdateListingRequest(string? Status, bool? Starred, string? Notes, string? CoverLetter);
 
@@ -238,6 +260,46 @@ public sealed record RefreshLogosResponseDto(int Updated);
 
 public sealed record StartScanResponseDto(ScanRunDto Run);
 
+/// <summary>
+/// Free-text "describe the job you want" input for previewing search terms. With Exclude set, the
+/// description is read as "describe what you don't want" and returns exclusion keywords instead.
+/// </summary>
+public sealed record SuggestSearchTermsRequest(
+    string? Description,
+    string? Location = null,
+    string? Country = null,
+    bool Exclude = false,
+    string? ResumeText = null);
+
+public sealed record SuggestSearchTermsResponseDto(IReadOnlyList<string> Keywords, IReadOnlyList<string> Terms, bool AiUsed);
+
+/// <summary>
+/// Asks for a drafted free-text search brief based on the candidate's CV. <paramref name="Description"/>
+/// is the text already in the box (refined instead of replaced), and <paramref name="WantDescription"/>
+/// is the "job you want" text that gives the exclusion draft something to mirror. With
+/// <paramref name="Exclude"/> set the "describe what you don't want" brief is written.
+/// </summary>
+public sealed record DraftDescriptionRequest(
+    bool Exclude = false,
+    string? Description = null,
+    string? WantDescription = null,
+    string? Location = null,
+    string? Country = null,
+    string? ResumeText = null,
+    IReadOnlyList<string>? Terms = null,
+    IReadOnlyList<string>? Boards = null,
+    int? HoursOld = null,
+    bool? RemoteOnly = null,
+    string? JobType = null,
+    IReadOnlyList<string>? ExcludeKeywords = null,
+    string? ExcludeDescription = null,
+    string? Seniority = null,
+    IReadOnlyList<string>? WorkModes = null);
+
+public sealed record DraftDescriptionResponseDto(string Description, bool AiUsed);
+
+public sealed record ScanBoardRequest(string Board);
+
 public sealed record RescoreResponseDto(int Total, int StrongMatches);
 
 public static class DtoMapper
@@ -253,6 +315,9 @@ public static class DtoMapper
 
     public static IReadOnlyList<ScoreLineDto> MapScoreLines(string scoreJson) =>
         WorkspaceJson.ReadList<ScoreLine>(scoreJson)
+            // Seniority still decides part of the score (junior and internship ads sink), it is just
+            // not shown as a bar: the box lists title, job skills, keywords and salary.
+            .Where(line => line.Key != "seniority")
             .Select(line => new ScoreLineDto(line.Key, line.Label, line.Weight, line.Ratio, line.Note))
             .ToList();
 
@@ -264,7 +329,8 @@ public static class DtoMapper
         listing.Liveness, listing.LivenessReason, listing.LivenessCheckedAt,
         listing.Status, listing.Starred,
         !string.IsNullOrWhiteSpace(listing.Description), !string.IsNullOrWhiteSpace(listing.CoverLetter),
-        listing.FirstSeenAt, listing.LastSeenAt);
+        listing.FirstSeenAt, listing.LastSeenAt,
+        listing.WorkFromHomeType, listing.PostedText, listing.ApplicantsText, listing.ApplicantsCount, listing.ListingType, listing.EasyApply);
 
     public static IReadOnlyList<RuleResultDto> MapRuleResults(string ruleResultsJson) =>
         WorkspaceJson.ReadList<RuleResult>(ruleResultsJson)
@@ -281,23 +347,26 @@ public static class DtoMapper
             listing.JobType, listing.JobLevel, listing.WorkFromHomeType, listing.SalaryMin, listing.SalaryMax,
             listing.SalaryCurrency, listing.SalaryInterval, listing.Description, listing.Emails, listing.Skills,
             listing.CompanyUrl, listing.CompanyIndustry,
-            RawText(raw, "job_function"),
-            RawText(raw, "experience_range"),
-            RawText(raw, "company_rating"),
-            RawInt(raw, "company_reviews_count"),
-            RawText(raw, "company_num_employees"),
-            RawText(raw, "company_revenue"),
-            RawText(raw, "company_addresses"),
-            RawText(raw, "company_description"),
+            listing.JobFunction ?? RawText(raw, "job_function"),
+            listing.ExperienceRange ?? RawText(raw, "experience_range"),
+            listing.CompanyRating is decimal rating
+                ? rating.ToString(global::System.Globalization.CultureInfo.InvariantCulture)
+                : RawText(raw, "company_rating"),
+            listing.CompanyReviewsCount ?? RawInt(raw, "company_reviews_count"),
+            listing.CompanyNumEmployees ?? RawText(raw, "company_num_employees"),
+            listing.CompanyRevenue ?? RawText(raw, "company_revenue"),
+            listing.CompanyAddresses ?? RawText(raw, "company_addresses"),
+            listing.CompanyDescription ?? RawText(raw, "company_description"),
             listing.Score, listing.Excluded, listing.ExcludedBy,
             listing.Eligibility, listing.EligibilityReason, listing.Liveness, listing.LivenessReason,
             listing.LivenessCheckedAt, MapScoreLines(listing.ScoreJson),
             MapRuleResults(listing.RuleResultsJson), MapAiEvaluation(listing), listing.Status, listing.Starred,
             listing.Notes, listing.CoverLetter,
-            listing.CoverLetterUpdatedAt, listing.FirstSeenAt, listing.LastSeenAt, listing.FirstRunId);
+            listing.CoverLetterUpdatedAt, listing.FirstSeenAt, listing.LastSeenAt, listing.FirstRunId,
+            listing.PostedText, listing.ApplicantsText, listing.ApplicantsCount, listing.VacancyCount, listing.ListingType, listing.EasyApply);
     }
 
-    /// <summary>Reads a scalar value from the stored JobSpy raw JSON, tolerating missing or odd types.</summary>
+    /// <summary>Reads a scalar value from the stored raw JSON, tolerating missing or odd types.</summary>
     private static string? RawText(string? rawJson, string name)
     {
         if (string.IsNullOrWhiteSpace(rawJson)) return null;
@@ -356,7 +425,14 @@ public static class DtoMapper
         }
     }
 
-    public static ScanIssueDto MapIssue(ScanIssue issue) => new(issue.Severity, issue.Board, issue.Term, issue.Message);
+    public static ScanIssueDto MapIssue(ScanIssue issue) =>
+        new(issue.Severity, issue.Board, issue.Term, issue.Message, issue.RetryAt, issue.RetrySeconds);
 }
 
-public sealed record ScanIssue(string Severity, string? Board, string? Term, string Message);
+public sealed record ScanIssue(
+    string Severity,
+    string? Board,
+    string? Term,
+    string Message,
+    DateTimeOffset? RetryAt = null,
+    int? RetrySeconds = null);

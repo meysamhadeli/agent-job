@@ -13,6 +13,7 @@ export const CSHARP_GERMANY_PRESET: WorkspacePayload = {
     minSalary: null,
     currency: 'EUR',
     excludeKeywords: [],
+    excludeDescription: '',
     hardRules: 'Reject if not stated: The role is in Germany or fully remote [germany, deutschland, berlin, remote]',
     notes: '',
     coverLetterLanguage: '',
@@ -22,31 +23,32 @@ export const CSHARP_GERMANY_PRESET: WorkspacePayload = {
     saveMinScore: null,
   },
   sourceOptions: {
-    // LinkedIn is the default board; other JobSpy boards can be ticked in workspace settings.
-    boards: ['linkedin'],
+    // Indeed and LinkedIn: LinkedIn guest search answers HTTP 429 quickly, Indeed keeps handing
+    // out postings. Other boards can be ticked in workspace settings.
+    boards: ['linkedin', 'indeed'],
     // Core keywords only: the planner expands them into combined, German-title and CV-skill
     // searches, and the AI assistant adds wording variants when it is enabled.
     terms: ['C#', '.NET', 'AI engineering'],
+    description: '',
     location: 'Germany',
-    resultsPerTerm: 50,
+    resultsPerTerm: 1000,
     hoursOld: 720,
     remoteOnly: false,
     easyApplyOnly: false,
     jobType: '',
     indeedCountry: 'germany',
-    fetchDescriptions: true,
     maxDetailsPerRun: 100,
   },
+  resumeText: '',
   intervalMinutes: 720,
   scheduleEnabled: false,
 };
 
-// Only boards the JobSpy MCP server searches; every search goes through JobSpy.
+// Only boards the in-app scrapers search.
 export const BOARDS: { id: string; label: string }[] = [
   { id: 'linkedin', label: 'LinkedIn' },
   { id: 'indeed', label: 'Indeed' },
-  { id: 'glassdoor', label: 'Glassdoor' },
-  { id: 'zip_recruiter', label: 'ZipRecruiter' },
+  { id: 'xing', label: 'XING' },
 ];
 
 export const EXTRA_BOARDS: { id: string; label: string }[] = [
@@ -74,7 +76,7 @@ export const CURRENCIES: string[] = [
 export interface CountryOption {
   code: string;
   name: string;
-  /** JobSpy country_indeed value for Indeed/Glassdoor. */
+  /** Indeed country value for the crawler. */
   indeed: string;
   currency: string;
 }

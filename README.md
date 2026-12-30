@@ -1,6 +1,6 @@
-# 💼 AgentJob
+# 💼 agent-job
 
-**AgentJob** is a local job-search desk for scanning job boards, scoring every
+**agent-job** is a local job-search desk for scanning job boards, scoring every
 posting against your profile and CV, tracking applications, and autofilling
 application forms in your own browser. It never submits applications
 automatically — you stay in control.
@@ -21,8 +21,8 @@ the other.
 
 ### 🔍 Job discovery and scanning
 
-- 🔎 **Job board search** through the JobSpy MCP server: LinkedIn, Indeed,
-  Glassdoor, ZipRecruiter, Bayt, Naukri, BDJobs, HelloWork, Seek.
+- 🔎 **Job board search** with built-in scrapers in the API: LinkedIn, Indeed,
+  XING, Bayt, Naukri, BDJobs, HelloWork, Seek.
 - 🧠 **Smart query expansion**: keywords expand into combined, local-language
   and CV-skill queries (optionally refined by AI).
 - 🚦 **Rate-limit aware scanning**: throttled requests, 429 pause/retry,
@@ -81,7 +81,7 @@ the other.
 
 ---
 
-## 🚀 Two ways to run AgentJob
+## 🚀 Two ways to run agent-job
 
 | Mode | Best for | How it starts |
 | --- | --- | --- |
@@ -123,8 +123,6 @@ API logs for the desktop app are written to:
 
 - 🔷 **.NET SDK 10** — backend API
 - 🟢 **Node.js 20+** — React renderer and Electron desktop app
-- 🐍 **uv** — runs `uvx mcp-jobspy@1.5.0` for job-board scanning
-  (<https://docs.astral.sh/uv/>)
 - 🌐 **Chrome or Edge** — optional, for the autofill extension
 - 🐳 **Docker Desktop** — optional, for Docker Compose
 
@@ -175,6 +173,10 @@ docker compose -f deployments/docker-compose.yml up --build
 - 🔌 API: **http://localhost:5229**
 - 💾 Data is stored in the `autojob-data` volume (`/app/App_Data`).
 - ⚙️ Docker sets `Storage__DatabasePath=App_Data/autojob.db`.
+- 🌍 The container ships **no browser**: open the desk in any browser on the host and
+  let the Chrome/Edge extension fill forms there. The API's browser-only steps (the
+  Playwright fallback for LinkedIn pages and the apply-page web search) are skipped
+  when no Chromium is installed; the direct board scrapers work without one.
 
 ---
 
@@ -188,7 +190,7 @@ Run the installer produced by the desktop build:
 src/AgentJob.Desktop/release/AgentJob-Setup-1.0.0.exe
 ```
 
-After installation, launch **AgentJob** from the Start Menu or Desktop
+After installation, launch **agent-job** from the Start Menu or Desktop
 shortcut. The desktop app:
 
 - 🧩 serves the built React UI over `app://agentjob`,
@@ -247,8 +249,7 @@ Desktop runtime environment overrides:
 
 > [!WARNING]
 > The desktop installer bundles Electron and the .NET API, but **does not
-> bundle** `uv`/`uvx` or Playwright Chromium; install those if you use board
-> scanning or browser automation.
+> bundle** Playwright Chromium; install it if you use browser automation.
 
 More desktop details are in [`src/AgentJob.Desktop/README.md`](src/AgentJob.Desktop/README.md).
 
@@ -256,12 +257,12 @@ More desktop details are in [`src/AgentJob.Desktop/README.md`](src/AgentJob.Desk
 
 ## 🧩 Install the Browser Autofill Extension
 
-1. Start AgentJob in **web mode** or **desktop mode** (API at
+1. Start agent-job in **web mode** or **desktop mode** (API at
    `http://localhost:5229`).
 2. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer
    mode**.
 3. Click **Load unpacked** and select `src/AgentJob.Extension`.
-4. Pin **AgentJob Autofill**. In the popup, confirm the API URL
+4. Pin **agent-job Autofill**. In the popup, confirm the API URL
    (`http://localhost:5229`) and set form-fill/AI icon preferences.
 5. Open a job posting, let the form fill, review it, submit it yourself, then
    use **Mark applied** / **Mark rejected** in the popup or the on-page dock.
@@ -280,8 +281,9 @@ More desktop details are in [`src/AgentJob.Desktop/README.md`](src/AgentJob.Desk
   API and Electron desktop app share `%APPDATA%\AgentJob\App_Data\autojob.db`
   on Windows (platform app-data equivalent elsewhere); Docker sets
   `App_Data/autojob.db` relative to the container content root.
-- `JobSpy:*` — MCP command/args, proxies, call timeouts, search/detail delays,
-  LinkedIn page budget and delays, rate-limit retry/cooldown, and search budget.
+- `Crawler:*` — user agent, LinkedIn jobs per batch, page delays, LinkedIn page
+  budget, rate-limit retry/cooldown, and search budget. Proxies are set in the app
+  (Settings → Proxy) and stored in the database, not in appsettings.
 - `Cors:Origins` — allowed frontend origins (default `http://localhost:5173`;
   Electron origin `app://agentjob` is always allowed).
 
@@ -296,7 +298,7 @@ database. API keys are never included in backups.
 ```text
 deployments/                Docker Compose and container configuration
 src/AgentJobDotNet.slnx     .NET 10 solution (API + tests)
-src/AgentJob.Api/           ASP.NET Core minimal API, EF Core + SQLite, JobSpy MCP client
+src/AgentJob.Api/           ASP.NET Core minimal API, EF Core + SQLite, direct job-board crawler
 src/AgentJob.Tests/         xUnit tests (in-memory SQLite)
 src/AgentJob.Web/           React 18 + TypeScript + Vite frontend
 src/AgentJob.Desktop/       Electron Windows shell + NSIS installer build

@@ -7,9 +7,13 @@ public sealed class Workspace
     public string Goal { get; set; } = "";
     public string ProfileJson { get; set; } = "{}";
     public string SourceOptionsJson { get; set; } = "{}";
+    /// <summary>PDF/file extraction of the uploaded CV. Attachment-only: never sent to an AI model.</summary>
     public string CvText { get; set; } = "";
     public string? CvFileName { get; set; }
     public string? CvFilePath { get; set; }
+
+    /// <summary>Pasted text resume. The only resume text AI prompts, drafts and scoring read.</summary>
+    public string ResumeText { get; set; } = "";
     public int IntervalMinutes { get; set; } = 720;
     public bool ScheduleEnabled { get; set; }
     public DateTimeOffset? NextScanAt { get; set; }
@@ -71,8 +75,34 @@ public sealed class Listing
     public string? Emails { get; set; }
     public string? Skills { get; set; }
     public string? CompanyUrl { get; set; }
+    public string? CompanyUrlDirect { get; set; }
     public string? CompanyIndustry { get; set; }
     public string? CompanyLogo { get; set; }
+    public string? CompanyAddresses { get; set; }
+    public string? CompanyNumEmployees { get; set; }
+    public string? CompanyRevenue { get; set; }
+    public string? CompanyDescription { get; set; }
+    public decimal? CompanyRating { get; set; }
+    public int? CompanyReviewsCount { get; set; }
+    public string? JobFunction { get; set; }
+    public string? ExperienceRange { get; set; }
+    /// <summary>Board badge such as promoted or sponsored (listing_type).</summary>
+    public string? ListingType { get; set; }
+    /// <summary>Relative posting age as the board shows it (for example "2 weeks ago").</summary>
+    public string? PostedText { get; set; }
+    /// <summary>Applicant text from the board page (for example "136 applicants" or "Over 100 people clicked apply").</summary>
+    public string? ApplicantsText { get; set; }
+    public int? ApplicantsCount { get; set; }
+    /// <summary>Number of open positions when the board states it (vacancy_count).</summary>
+    public int? VacancyCount { get; set; }
+    /// <summary>
+    /// True when the posting is applied to on the board itself (LinkedIn/Indeed Easy Apply, XING
+    /// "Einfach bewerben"), false when the board sends the applicant to the employer, null when the
+    /// board does not say.
+    /// </summary>
+    public bool? EasyApply { get; set; }
+    /// <summary>When the employer's own posting page was last looked up for this listing.</summary>
+    public DateTimeOffset? ApplyUrlCheckedAt { get; set; }
     public string RawJson { get; set; } = "{}";
 
     public int Score { get; set; }
@@ -248,7 +278,7 @@ public sealed class Contact
 }
 
 /// <summary>
-/// Measured outcome of one JobSpy search term for a workspace: how often it ran and how many
+/// Measured outcome of one search term for a workspace: how often it ran and how many
 /// listings it found, scored and produced as strong matches. The planner reuses proven terms
 /// and skips terms that keep producing nothing good.
 /// </summary>

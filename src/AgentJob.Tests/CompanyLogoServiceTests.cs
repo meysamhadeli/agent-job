@@ -1,6 +1,6 @@
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.JobSpy;
+using AgentJob.Api.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -159,7 +159,7 @@ public class CompanyLogoServiceTests : IAsyncLifetime
         pages.Logos["https://de.linkedin.com/company/hannover-re"] =
             "https://media.licdn.com/dms/image/v2/hannover_re_logo";
         var service = new CompanyLogoService(factory, pages, _time, NullLogger<CompanyLogoService>.Instance,
-            Options.Create(new JobSpyOptions { LinkedInPageDelayMilliseconds = 0, RateLimitRetryCount = 0 }));
+            Options.Create(new CrawlerOptions { LinkedInPageDelayMilliseconds = 0, RateLimitRetryCount = 0 }));
 
         await using var db = factory.CreateDbContext();
         var updated = await service.FetchMissingLogosAsync(db, listings);
@@ -183,7 +183,7 @@ public class CompanyLogoServiceTests : IAsyncLifetime
         };
         var pages = new FakeCompanyPages();
         var service = new CompanyLogoService(factory, pages, _time, NullLogger<CompanyLogoService>.Instance,
-            Options.Create(new JobSpyOptions { LinkedInPageDelayMilliseconds = 0, RateLimitRetryCount = 0 }));
+            Options.Create(new CrawlerOptions { LinkedInPageDelayMilliseconds = 0, RateLimitRetryCount = 0 }));
 
         await using var db = factory.CreateDbContext();
         var updated = await service.FetchMissingLogosAsync(db, listings);
@@ -203,7 +203,7 @@ public class CompanyLogoServiceTests : IAsyncLifetime
         };
         var pages = new FakeCompanyPages(LinkedInPageStatus.RateLimited);
         var service = new CompanyLogoService(factory, pages, _time, NullLogger<CompanyLogoService>.Instance,
-            Options.Create(new JobSpyOptions { LinkedInPageDelayMilliseconds = 0, RateLimitRetryCount = 0 }));
+            Options.Create(new CrawlerOptions { LinkedInPageDelayMilliseconds = 0, RateLimitRetryCount = 0 }));
 
         await using var db = factory.CreateDbContext();
         var issues = new List<AgentJob.Api.Features.ScanIssue>();

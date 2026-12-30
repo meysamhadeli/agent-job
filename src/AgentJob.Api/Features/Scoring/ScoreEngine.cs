@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using AgentJob.Api.Features.Cv;
 using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Scans;
 
 namespace AgentJob.Api.Features.Scoring;
 
@@ -57,6 +58,8 @@ public sealed class ScoreEngine
     private const int SeniorityWeight = 10;
     private const int SalaryWeight = 10;
     private const double ResumeSkillWeight = 0.75;
+    /// <summary>Resume-only skills can top the skills line up by at most this share of the profile skills.</summary>
+    private const double ResumeSkillBonusShare = 0.25;
 
     private static readonly HashSet<string> GenericRoleTokens = new(StringComparer.Ordinal)
     {
@@ -76,24 +79,51 @@ public sealed class ScoreEngine
 
     private static readonly Dictionary<string, int> LevelRanks = new(StringComparer.Ordinal)
     {
-        ["intern"] = 0, ["internship"] = 0, ["junior"] = 1, ["entry"] = 1, ["associate"] = 2,
-        ["mid"] = 2, ["middle"] = 2, ["senior"] = 3, ["lead"] = 4, ["principal"] = 4, ["staff"] = 4,
-        ["director"] = 5, ["head"] = 5, ["executive"] = 5, ["c-level"] = 5,
+        ["intern"] = 0, ["internship"] = 0, ["trainee"] = 0, ["traineeship"] = 0, ["praktikum"] = 0,
+        ["praktikant"] = 0, ["praktikantin"] = 0, ["werkstudent"] = 0, ["werkstudentin"] = 0,
+        ["ausbildung"] = 0, ["azubi"] = 0,
+        ["junior"] = 1, ["jr"] = 1, ["entry"] = 1, ["berufseinsteiger"] = 1, ["berufseinsteigerin"] = 1,
+        ["associate"] = 2, ["mid"] = 2, ["middle"] = 2,
+        ["senior"] = 3, ["sr"] = 3,
+        ["lead"] = 4, ["principal"] = 4, ["staff"] = 4, ["teamleiter"] = 4, ["teamleiterin"] = 4,
+        ["director"] = 5, ["head"] = 5, ["leiter"] = 5, ["leiterin"] = 5, ["executive"] = 5, ["c-level"] = 5,
+    };
+
+    /// <summary>
+    /// Exclusion words about the level of the role. Job ads mention junior colleagues or
+    /// internships in passing ("you mentor junior engineers"), so these only drop a listing
+    /// whose own title or job level carries the word.
+    /// </summary>
+    private static readonly HashSet<string> TitleOnlyExclusions = new(StringComparer.Ordinal)
+    {
+        "intern", "internship", "internships", "junior", "jr", "entry", "trainee", "trainees",
+        "werkstudent", "werkstudentin", "praktikant", "praktikantin", "praktikum", "ausbildung", "azubi",
     };
 
     public ScoreResult Score(ListingText listing, SearchProfile profile, DateOnly today, ScoreContext? context = null)
     {
         var title = Bag(listing.Title);
+        // Title and posting text are what the fit is measured against; company and location only
+        // count for the exclusion check below so a city or employer name never looks like a match.
+        var description = Bag(string.Join(' ', listing.Description, listing.Skills));
+        var posting = Bag(string.Join(' ', listing.Title, listing.Description, listing.Skills));
         var text = Bag(string.Join(' ', listing.Title, listing.Company, listing.Location, listing.Description, listing.Skills));
+        var titleAndLevel = Bag(string.Join(' ', listing.Title, listing.JobLevel));
         var ruleText = Tokens(string.Join(' ', listing.Title, listing.Company, listing.Location, listing.Description, listing.JobType, listing.JobLevel));
         var normalizedText = NormalizeText(string.Join(' ', listing.Title, listing.Company, listing.Description, listing.Skills));
         var lines = new List<ScoreLine>();
 
-        // Hard rules: a disallowed keyword removes the listing.
-        foreach (var keyword in profile.ExcludeKeywords)
+        // Hard rules: a disallowed keyword removes the listing. Keywords from the free-text
+        // "describe what you don't want" field count the same way as explicit exclude keywords.
+        var excludeKeywords = profile.ExcludeKeywords
+            .Concat(SearchQueryPlanner.ExcludeKeywordsFromDescription(profile.ExcludeDescription))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var keyword in excludeKeywords)
         {
             var keywordTokens = Tokens(keyword);
-            if (keywordTokens.Count > 0 && keywordTokens.All(text.Matches))
+            if (keywordTokens.Count == 0) continue;
+            var haystack = keywordTokens.All(TitleOnlyExclusions.Contains) ? titleAndLevel : text;
+            if (keywordTokens.All(haystack.Matches))
             {
                 lines.Add(new ScoreLine("exclude", "Excluded", 0, 0, $"Contains excluded keyword \"{keyword}\""));
                 return new ScoreResult(0, true, keyword, lines);
@@ -114,26 +144,54 @@ public sealed class ScoreEngine
         var skills = EffectiveSkills(profile, context, out var resumeOnly);
         if (skills.Count > 0)
         {
+            // Profile skills are the core of the fit and count at full weight. Skills that only the
+            // resume text names are a bonus: their matched weight can add at most a quarter of the
+            // profile weight, so a long resume never dilutes a focused profile with 20 extra skills.
+            var profileCount = skills.Count - resumeOnly.Count;
             var matched = new List<string>();
-            var matchedWeight = 0.0;
-            var totalWeight = 0.0;
+            var matchedProfileSkills = new List<string>();
+            var matchedResumeSkills = new List<string>();
+            var profileWeight = 0.0;
+            var matchedProfile = 0.0;
+            var matchedResume = 0.0;
+            var resumeWeight = 0.0;
             for (var i = 0; i < skills.Count; i++)
             {
-                var weight = resumeOnly.Contains(skills[i], StringComparer.OrdinalIgnoreCase) ? ResumeSkillWeight : 1.0;
-                totalWeight += weight;
-                if (!MatchesPhrase(text, skills[i])) continue;
+                var fromResumeSkill = i >= profileCount;
+                var weight = fromResumeSkill ? ResumeSkillWeight : 1.0;
+                if (fromResumeSkill) resumeWeight += weight;
+                else profileWeight += weight;
+                if (!MatchesPhrase(posting, skills[i])) continue;
                 matched.Add(skills[i]);
-                matchedWeight += weight;
+                if (fromResumeSkill)
+                {
+                    matchedResume += weight;
+                    matchedResumeSkills.Add(skills[i]);
+                }
+                else
+                {
+                    matchedProfile += weight;
+                    matchedProfileSkills.Add(skills[i]);
+                }
             }
-            var ratio = totalWeight <= 0 ? 0 : Math.Round(matchedWeight / totalWeight, 4);
-            var missing = skills.Except(matched, StringComparer.OrdinalIgnoreCase).Take(5).ToList();
-            var fromResume = matched.Count(skill => resumeOnly.Contains(skill, StringComparer.OrdinalIgnoreCase));
+            double ratio;
+            if (profileWeight > 0)
+                ratio = Math.Round(Math.Min(1.0, (matchedProfile + Math.Min(matchedResume, profileWeight * ResumeSkillBonusShare)) / profileWeight), 4);
+            else
+                ratio = resumeWeight <= 0 ? 0 : Math.Round(matchedResume / resumeWeight, 4);
+            // "Missing" means the job does not ask for that profile skill; resume-only skills are a bonus.
+            var missing = skills.Take(profileCount).Except(matchedProfileSkills, StringComparer.OrdinalIgnoreCase).Take(5).ToList();
+            // The line reads from the job's side: the skills the posting asks for, matched against the
+            // skills of the pasted resume text (profile skills plus the ones only the resume names).
+            // Profile skills come first so the resume-only tail is what gets cut off when long.
+            var shown = matchedProfileSkills.Concat(matchedResumeSkills).Take(6).ToList();
+            var resumeShown = shown.Count(skill => matchedResumeSkills.Contains(skill, StringComparer.OrdinalIgnoreCase));
             var note = matched.Count == 0
-                ? "None of the listed skills found"
-                : $"{matched.Count} of {skills.Count} skills found ({string.Join(", ", matched.Take(6))})" +
-                  (fromResume > 0 ? $"; {fromResume} from the CV" : "") +
-                  (missing.Count > 0 ? $"; missing: {string.Join(", ", missing)}" : "");
-            lines.Add(new ScoreLine("skills", "Skills", SkillWeight, ratio, note));
+                ? "The job asks for none of the skills in your resume text"
+                : $"Job needs {string.Join(", ", shown)}" +
+                  (resumeShown > 0 ? $" ({resumeShown} from the resume text)" : "") +
+                  (missing.Count > 0 ? $"; not asked for: {string.Join(", ", missing)}" : "");
+            lines.Add(new ScoreLine("skills", "Job skills", SkillWeight, ratio, note));
             weighted += SkillWeight * ratio;
             weights += SkillWeight;
         }
@@ -144,27 +202,42 @@ public sealed class ScoreEngine
             if (cleaned.Count > 0)
             {
                 var matched = new List<string>();
+                var inTitle = 0;
+                var inDescription = 0;
                 var sum = 0.0;
                 foreach (var keyword in cleaned)
                 {
-                    if (MatchesPhrase(title, keyword)) { sum += 1.0; matched.Add(keyword); }
-                    else if (MatchesPhrase(text, keyword)) { sum += 0.8; matched.Add(keyword); }
+                    // A keyword in the job title counts fully; one only in the posting text counts less.
+                    if (MatchesPhrase(title, keyword)) { sum += 1.0; inTitle++; matched.Add(keyword); }
+                    else if (MatchesPhrase(description, keyword)) { sum += 0.8; inDescription++; matched.Add(keyword); }
                 }
                 var ratio = Math.Round(sum / cleaned.Count, 4);
                 var missing = cleaned.Where(keyword => !matched.Contains(keyword, StringComparer.OrdinalIgnoreCase)).Take(5).ToList();
                 var note = matched.Count == 0
-                    ? "None of the search keywords found"
-                    : $"{matched.Count} of {cleaned.Count} search keywords found ({string.Join(", ", matched.Take(6))})" +
+                    ? "None of the search keywords found in the title or description"
+                    : $"{matched.Count} of {cleaned.Count} search keywords found ({string.Join(", ", matched.Take(6))}); {inTitle} in the title, {inDescription} in the description" +
                       (missing.Count > 0 ? $"; missing: {string.Join(", ", missing)}" : "");
+                if (description.Raw.Count == 0 && missing.Count > 0)
+                    note += "; the posting text has not been read yet";
                 lines.Add(new ScoreLine("keywords", "Search keywords", KeywordWeight, ratio, note));
                 weighted += KeywordWeight * ratio;
                 weights += KeywordWeight;
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(profile.Seniority))
+        // Seniority comes from the profile when set; otherwise the pasted resume text names it
+        // ("Senior Software Engineer", "10 years"), so junior and internship ads sink without setup.
+        var seniority = profile.Seniority;
+        var seniorityFromResume = false;
+        if (string.IsNullOrWhiteSpace(seniority) && !string.IsNullOrWhiteSpace(context?.ResumeText))
         {
-            var (ratio, note) = MatchSeniority(listing, title, normalizedText, profile.Seniority);
+            seniority = WorkspaceResume.SuggestSeniority(context!.ResumeText);
+            seniorityFromResume = seniority.Length > 0;
+        }
+        if (!string.IsNullOrWhiteSpace(seniority))
+        {
+            var (ratio, note) = MatchSeniority(listing, title, normalizedText, seniority);
+            if (seniorityFromResume) note += " (read from the resume text)";
             lines.Add(new ScoreLine("seniority", "Seniority", SeniorityWeight, ratio, note));
             weighted += SeniorityWeight * ratio;
             weights += SeniorityWeight;
@@ -248,10 +321,12 @@ public sealed class ScoreEngine
     {
         var best = 0.0;
         string? bestRole = null;
+        string? anyRole = null;
         foreach (var role in roles)
         {
             var roleTokens = Tokens(role);
             if (roleTokens.Count == 0) continue;
+            anyRole ??= role;
             var specific = roleTokens.Where(t => !GenericRoleTokens.Contains(t)).ToList();
             var considered = specific.Count > 0 ? specific : roleTokens.ToList();
             var matched = considered.Count(titleTokens.Matches);
@@ -262,7 +337,8 @@ public sealed class ScoreEngine
                 bestRole = role;
             }
         }
-        if (bestRole is null) return (0, "No target roles configured");
+        if (anyRole is null) return (0, "No target roles configured");
+        if (bestRole is null) return (0, $"Title does not match any target role ({string.Join(", ", roles.Take(3))})");
         var note = best >= 1
             ? $"Title matches \"{bestRole}\""
             : best > 0
@@ -335,18 +411,21 @@ public sealed class ScoreEngine
         var detectedText = detectedRank is null ? "" : listing.JobLevel ?? "";
         if (detectedRank is null)
         {
+            // The title is the reliable signal: ads mention junior colleagues, trainings or
+            // "Ausbildung" in the posting text, which must never relabel a senior role.
             foreach (var (word, rank) in LevelRanks)
-                if (titleTokens.Raw.Contains(word) || (word.Length > 4 && normalizedText.Contains(word)))
-                {
-                    detectedRank = rank;
-                    detectedText = word;
-                    break;
-                }
+            {
+                if (!titleTokens.Raw.Contains(word)) continue;
+                if (detectedRank is not null && detectedRank >= rank) continue;
+                detectedRank = rank;
+                detectedText = word;
+            }
         }
         if (wanted is null) return (0.7, "Unrecognized seniority preference");
         if (detectedRank is null) return (0.6, "Seniority not stated");
         var distance = Math.Abs(wanted.Value - detectedRank.Value);
-        var ratio = distance == 0 ? 1.0 : distance == 1 ? 0.7 : distance == 2 ? 0.4 : 0.1;
+        // A role two levels away (senior vs internship) is the wrong job, not a near match.
+        var ratio = distance == 0 ? 1.0 : distance == 1 ? 0.7 : distance == 2 ? 0.2 : 0.0;
         var note = distance == 0
             ? $"Seniority matches ({detectedText})"
             : $"Listing looks {detectedText}, you asked for {seniority}";
@@ -471,6 +550,25 @@ public sealed class ScoreEngine
     };
 
     private static readonly string[] StemSuffixes = ["ings", "ing", "ers", "er", "ment", "ed"];
+
+    /// <summary>
+    /// True when one of the search keywords shows up in the job title or the posting text, which
+    /// is how a searched listing proves it is about what the user asked for (a board happily
+    /// returns unrelated ads for the same query).
+    /// </summary>
+    public static bool MatchesTitleOrDescription(ListingText listing, IReadOnlyList<string> keywords)
+    {
+        if (keywords.Count == 0) return true;
+        var title = Bag(listing.Title);
+        var text = Bag($"{listing.Description} {listing.Skills}");
+        foreach (var keyword in keywords)
+        {
+            var cleaned = keyword?.Trim();
+            if (string.IsNullOrEmpty(cleaned)) continue;
+            if (MatchesPhrase(title, cleaned) || MatchesPhrase(text, cleaned)) return true;
+        }
+        return false;
+    }
 
     /// <summary>Token set with a stemmed view so "engineer" matches "engineering" and "developer" matches "developers".</summary>
     private sealed class TokenBag

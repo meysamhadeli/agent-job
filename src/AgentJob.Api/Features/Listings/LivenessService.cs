@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
+using AgentJob.Api.Crawler;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Listings;
@@ -59,6 +60,7 @@ public sealed class LivenessService(
             AllowAutoRedirect = true,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
             MaxAutomaticRedirections = 8,
+            Proxy = SystemProxySwitch.Instance,
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(

@@ -32,7 +32,7 @@
           return;
         }
         if (!response) {
-          reject(new Error('No response from the AgentJob extension worker.'));
+          reject(new Error('No response from the agent-job extension worker.'));
           return;
         }
         if (!response.ok) {
@@ -138,7 +138,7 @@
         }
         button:hover { background: #1f6feb; }
       </style>
-      <button type="button">✦ Draft with AgentJob</button>`;
+      <button type="button">✦ Draft with agent-job</button>`;
     shadow.querySelector('button').addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -230,9 +230,9 @@
         .status.err { color: #ff9a9a; }
         .status.ok { color: #66d19e; }
       </style>
-      <div class="panel" role="dialog" aria-label="AgentJob draft">
+      <div class="panel" role="dialog" aria-label="agent-job draft">
         <div class="head">
-          <span class="title">✦ Draft with AgentJob</span>
+          <span class="title">✦ Draft with agent-job</span>
           <button class="close" type="button" aria-label="Close">×</button>
         </div>
         <div class="question"></div>

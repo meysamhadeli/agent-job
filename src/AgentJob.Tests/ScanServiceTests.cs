@@ -3,7 +3,7 @@ using AgentJob.Api.Features.Listings;
 using AgentJob.Api.Features.Profiles;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Scoring;
-using AgentJob.Api.JobSpy;
+using AgentJob.Api.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -104,23 +104,39 @@ public class ScanServiceTests : IAsyncLifetime
         return (workspaceId, runId);
     }
 
-    private ScanService CreateService(FakeProvider provider, JobSpyOptions? options = null, LinkedInJobPageClient? pages = null) =>
+    private ScanService CreateService(ICrawlerSearchProvider provider, CrawlerOptions? options = null, LinkedInJobPageClient? pages = null) =>
         new(Factory(), provider, new ScoreEngine(), _time, NullLogger<ScanService>.Instance,
-            jobSpyOptions: options is null ? null : Microsoft.Extensions.Options.Options.Create(options),
+            crawlerOptions: options is null ? null : Microsoft.Extensions.Options.Options.Create(options),
             linkedInPages: pages);
+
+    [Fact]
+    public async Task DraftDescription_falls_back_to_the_profile_when_the_assistant_is_missing()
+    {
+        var (workspaceId, _) = await SeedWorkspaceAsync();
+        var service = CreateService(new FakeProvider());
+
+        var want = await service.DraftDescriptionAsync(workspaceId, new AgentJob.Api.Features.DraftDescriptionRequest());
+        var exclude = await service.DraftDescriptionAsync(workspaceId, new AgentJob.Api.Features.DraftDescriptionRequest(Exclude: true));
+
+        Assert.False(want.AiUsed);
+        Assert.Contains("C# Developer or .NET Developer", want.Description);
+        Assert.Contains("C#", want.Description);
+        Assert.False(exclude.AiUsed);
+        Assert.Contains("No roles outside C# Developer or .NET Developer", exclude.Description);
+    }
 
     [Fact]
     public async Task ExecuteRun_skips_a_board_that_recently_rate_limited()
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync();
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
             new Dictionary<string, int>(),
             [],
             new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
             []);
-        var options = new JobSpyOptions { SearchDelayMilliseconds = 0, DetailDelayMilliseconds = 0, RateLimitCooldownMinutes = 15, RateLimitRetryCount = 0 };
+        var options = new CrawlerOptions {  RateLimitCooldownMinutes = 15, RateLimitRetryCount = 0 };
         var service = CreateService(provider, options);
 
         await service.ExecuteRunAsync(workspaceId, runId);
@@ -139,13 +155,15 @@ public class ScanServiceTests : IAsyncLifetime
             });
             await db.SaveChangesAsync();
         }
-        await service.ExecuteRunAsync(workspaceId, secondRunId);
+        // A fresh service instance (like the app after a restart) still knows about the cooldown.
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, secondRunId);
 
         Assert.Single(provider.SearchRequests);
         await using var check = await Factory().CreateDbContextAsync();
         var second = await check.ScanRuns.FindAsync(secondRunId);
         Assert.Equal("completed", second!.Status);
         Assert.Contains("slow down", second.IssuesJson);
+        Assert.Contains("BoardCooldowns", check.AppSettings.Select(setting => setting.Key).ToList());
     }
 
     [Fact]
@@ -156,26 +174,24 @@ public class ScanServiceTests : IAsyncLifetime
         var linkedinCalls = 0;
         provider.SearchHandler = request =>
         {
-            if (request.SearchTerm != "C#") return new JobSpySearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
+            if (request.SearchTerm != "C#") return new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
             linkedinCalls++;
             return linkedinCalls == 1
-                ? new JobSpySearchResponse(
+                ? new CrawlerSearchResponse(
                     "search-failed",
                     new Dictionary<string, int>(),
                     [],
                     new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
                     [])
-                : new JobSpySearchResponse(
+                : new CrawlerSearchResponse(
                     "search-ok",
                     new Dictionary<string, int> { ["linkedin"] = 1 },
-                    [new JobSpyJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                    [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
                     [],
                     []);
         };
-        var options = new JobSpyOptions
+        var options = new CrawlerOptions
         {
-            SearchDelayMilliseconds = 0,
-            DetailDelayMilliseconds = 0,
             RateLimitRetryCount = 2,
             RateLimitRetryDelaySeconds = 0,
             RateLimitCooldownMinutes = 15,
@@ -187,7 +203,9 @@ public class ScanServiceTests : IAsyncLifetime
         await using var db = await Factory().CreateDbContextAsync();
         var run = await db.ScanRuns.FindAsync(runId);
         Assert.Equal("completed", run!.Status);
-        Assert.DoesNotContain("429", run.IssuesJson);
+        // The retried batch ends up as a returned batch, never as a failure.
+        Assert.Contains("\"severity\":\"success\"", run.IssuesJson);
+        Assert.DoesNotContain("\"severity\":\"error\"", run.IssuesJson);
         var listing = Assert.Single(await db.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync());
         Assert.Equal("li-1", listing.ExternalId);
     }
@@ -197,11 +215,11 @@ public class ScanServiceTests : IAsyncLifetime
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync();
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
             new Dictionary<string, int> { ["linkedin"] = 2 },
             [
-                new JobSpyJob
+                new CrawlerJob
                 {
                     Id = "li-1",
                     Site = "linkedin",
@@ -211,7 +229,7 @@ public class ScanServiceTests : IAsyncLifetime
                     JobUrl = "https://www.linkedin.com/jobs/view/1",
                     DatePosted = new DateOnly(2026, 12, 21),
                 },
-                new JobSpyJob
+                new CrawlerJob
                 {
                     Id = "li-2",
                     Site = "linkedin",
@@ -248,18 +266,25 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteRun_upserts_existing_listing_instead_of_duplicating()
+    public async Task ExecuteRun_replaces_old_listings_with_the_new_scan()
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync();
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
-            new Dictionary<string, int> { ["linkedin"] = 1 },
-            [new JobSpyJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+            new Dictionary<string, int> { ["linkedin"] = 2 },
+            [
+                new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" },
+                new CrawlerJob { Id = "li-gone", Site = "linkedin", Title = "PHP Developer", Company = "Old Corp", Location = "Berlin, Germany" },
+            ],
             [],
             []);
 
         await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+        await using (var first = await Factory().CreateDbContextAsync())
+        {
+            Assert.Equal(2, await first.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+        }
 
         var secondRunId = Guid.NewGuid();
         await using (var db = await Factory().CreateDbContextAsync())
@@ -275,10 +300,10 @@ public class ScanServiceTests : IAsyncLifetime
             });
             await db.SaveChangesAsync();
         }
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-2",
             new Dictionary<string, int> { ["linkedin"] = 1 },
-            [new JobSpyJob { Id = "li-1", Site = "linkedin", Title = "C# Developer (updated)", Company = "ACME", Location = "Berlin, Germany" }],
+            [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer (updated)", Company = "ACME", Location = "Berlin, Germany" }],
             [],
             []);
         await CreateService(provider).ExecuteRunAsync(workspaceId, secondRunId);
@@ -286,30 +311,75 @@ public class ScanServiceTests : IAsyncLifetime
         await using var check = await Factory().CreateDbContextAsync();
         var listings = await check.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync();
         var listing = Assert.Single(listings);
+        Assert.Equal("li-1", listing.ExternalId);
         Assert.Equal("C# Developer (updated)", listing.Title);
         var second = await check.ScanRuns.FindAsync(secondRunId);
         Assert.Equal(1, second!.FoundCount);
-        Assert.Equal(0, second.NewCount);
+        Assert.Equal(1, second.NewCount);
+        // The feed replacement is silent: the desk only reports batch outcomes, no clean-feed note.
+        Assert.DoesNotContain("removed", second.IssuesJson);
     }
 
     [Fact]
     public async Task ExecuteRun_reports_partial_status_when_a_board_fails()
     {
-        var (workspaceId, runId) = await SeedWorkspaceAsync();
-        var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
-            "search-1",
-            new Dictionary<string, int> { ["linkedin"] = 1 },
-            [new JobSpyJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
-            new Dictionary<string, string> { ["indeed"] = "429 rate limited" },
-            []);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(boards: ["linkedin", "indeed"]);
+        var provider = new FakeProvider
+        {
+            SearchHandler = request => request.Sites.Contains("indeed")
+                ? new CrawlerSearchResponse(
+                    "search-indeed",
+                    new Dictionary<string, int>(),
+                    [],
+                    new Dictionary<string, string> { ["indeed"] = "429 rate limited" },
+                    [])
+                : new CrawlerSearchResponse(
+                    "search-linkedin",
+                    new Dictionary<string, int> { ["linkedin"] = 1 },
+                    [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                    [],
+                    []),
+        };
 
         await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
 
         await using var db = await Factory().CreateDbContextAsync();
         var run = await db.ScanRuns.FindAsync(runId);
         Assert.Equal("partial", run!.Status);
-        Assert.Contains("429 rate limited", run.IssuesJson);
+        Assert.Contains("HTTP 429", run.IssuesJson);
+        // Every board is asked on its own call, so one board's failure never hides the other's result.
+        Assert.Contains(provider.SearchRequests, request => request.Sites.SequenceEqual(["linkedin"]));
+        Assert.Contains(provider.SearchRequests, request => request.Sites.SequenceEqual(["indeed"]));
+    }
+
+    [Fact]
+    public async Task ExecuteRun_does_not_wait_on_a_board_without_a_rate_limit()
+    {
+        // Indeed has no rate limit: its failure is reported at once instead of burning the retry
+        // pauses (30 s + 60 s) the LinkedIn strategy sleeps through.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(boards: ["indeed"]);
+        var provider = new FakeProvider
+        {
+            SearchHandler = _ => new CrawlerSearchResponse(
+                "search-indeed",
+                new Dictionary<string, int>(),
+                [],
+                new Dictionary<string, string> { ["indeed"] = "response status code 429 (blocked: use a proxy)" },
+                []),
+        };
+        var options = new CrawlerOptions { RateLimitRetryCount = 2, RateLimitRetryDelaySeconds = 30 };
+
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
+
+        Assert.Single(provider.SearchRequests);
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Equal("failed", run!.Status);
+        Assert.Contains("HTTP 429", run.IssuesJson);
+        Assert.DoesNotContain("slow down", run.IssuesJson);
+        // No retry countdown and no cooldown row: Indeed has no rate limit to wait out.
+        Assert.Contains("\"retrySeconds\":null", run.IssuesJson);
+        Assert.DoesNotContain("BoardCooldowns", db.AppSettings.Select(setting => setting.Key).ToList());
     }
 
     [Fact]
@@ -337,7 +407,7 @@ public class ScanServiceTests : IAsyncLifetime
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 2);
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
             new Dictionary<string, int> { ["linkedin"] = 4 },
             Enumerable.Range(1, 4).Select(n => LinkedInJob(n)).ToList(),
@@ -346,14 +416,177 @@ public class ScanServiceTests : IAsyncLifetime
         var pages = new FakeLinkedInPages(Enumerable.Range(1, 4).ToDictionary(
             n => (1000000 + n).ToString(),
             n => new LinkedInPageData($"Page description {n}", $"https://media.licdn.com/company-logo-{n}.png", null, null, null, null)));
-        var options = new JobSpyOptions { SearchDelayMilliseconds = 0, DetailDelayMilliseconds = 0, LinkedInPageDelayMilliseconds = 0, LinkedInPageBudgetSeconds = 0 };
+        var options = new CrawlerOptions {  LinkedInPageDelayMilliseconds = 0, LinkedInPageBudgetSeconds = 0 };
 
         await CreateService(provider, options, pages).ExecuteRunAsync(workspaceId, runId);
 
-        Assert.Equal(["1000001", "1000002"], pages.Requested);
+        // The allowance is 2 pages, so two of the four listings got theirs read; the pages are read
+        // side by side now, so which two is not fixed.
+        Assert.Equal(2, pages.Requested.Count);
+        Assert.Equal(2, pages.Requested.Distinct().Count());
         await using var db = await Factory().CreateDbContextAsync();
         Assert.Equal(2, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId && l.CompanyLogo != null && l.CompanyLogo != ""));
         Assert.Equal(2, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId && l.Description != null && l.Description != ""));
+    }
+
+    [Fact]
+    public async Task ExecuteRun_completes_and_scores_each_batch_as_it_arrives()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 25, resultsPerTerm: 50);
+        var provider = new FakeProvider
+        {
+            SearchHandler = request =>
+            {
+                var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
+                    .Select(LinkedInJob)
+                    .ToList();
+                return new CrawlerSearchResponse(
+                    $"search-{request.Offset}",
+                    new Dictionary<string, int> { ["linkedin"] = jobs.Count },
+                    jobs,
+                    [],
+                    []);
+            },
+        };
+        var pages = new FakeLinkedInPages(new Dictionary<string, LinkedInPageData>
+        {
+            ["1000001"] = new LinkedInPageData("Page description 1", "https://media.licdn.com/company-logo-1.png", null, null, null, null),
+            ["1000026"] = new LinkedInPageData("Page description 26", "https://media.licdn.com/company-logo-26.png", null, null, null, null),
+        });
+        var options = new CrawlerOptions
+        {
+            LinkedInResultsPerRequest = 25,
+            LinkedInPageDelayMilliseconds = 0,
+            LinkedInPageBudgetSeconds = 0,
+            RateLimitRetryCount = 0,
+            SearchBudgetMinutes = 0,
+        };
+
+        await CreateService(provider, options, pages).ExecuteRunAsync(workspaceId, runId);
+
+        // Both LinkedIn batches of 25 jobs were asked, and each batch read its own 25 job pages:
+        // the page allowance starts over per batch instead of running out after the first one.
+        Assert.Equal([0, 25], provider.SearchRequests.Select(request => request.Offset).ToList());
+        Assert.Equal(50, pages.Requested.Count);
+        Assert.Contains("1000001", pages.Requested);
+        Assert.Contains("1000026", pages.Requested);
+        await using var db = await Factory().CreateDbContextAsync();
+        var listings = await db.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync();
+        Assert.Equal(50, listings.Count);
+        // Every listing of every batch was scored as soon as its batch arrived.
+        Assert.All(listings, listing => Assert.NotEqual("[]", listing.ScoreJson));
+        var first = listings.Single(l => l.ExternalId == "li-1000001");
+        Assert.Equal("Page description 1", first.Description);
+        Assert.Equal("https://media.licdn.com/company-logo-1.png", first.CompanyLogo);
+        var last = listings.Single(l => l.ExternalId == "li-1000026");
+        Assert.Equal("Page description 26", last.Description);
+    }
+
+    [Fact]
+    public async Task Polish_pauses_through_a_rate_limit_and_reads_the_listing_page_anyway()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 10);
+        await using (var seed = await Factory().CreateDbContextAsync())
+        {
+            seed.Listings.Add(new Listing
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspaceId,
+                Source = "linkedin",
+                ExternalId = "li-1000002",
+                Title = "C# .NET Developer",
+                Company = "ACME",
+                JobUrl = "https://www.linkedin.com/jobs/view/1000002",
+                Status = "new",
+                ScoreJson = "[]",
+                FirstSeenAt = _time.GetUtcNow(),
+                LastSeenAt = _time.GetUtcNow(),
+                FirstRunId = runId,
+            });
+            await seed.SaveChangesAsync();
+        }
+        var pages = new FakeLinkedInPages(new Dictionary<string, LinkedInPageData>
+            {
+                ["1000002"] = new LinkedInPageData(
+                    "Full description from the LinkedIn page.", "https://media.licdn.com/company-logo-2.png", null, null, null, null),
+            })
+        {
+            // The board blocks the first read: the background polish waits it out and asks again
+            // instead of dropping the listing.
+            RateLimitedCalls = 1,
+        };
+        var options = new CrawlerOptions
+        {
+            LinkedInPageDelayMilliseconds = 0,
+            LinkedInPageBudgetSeconds = 0,
+            RateLimitCooldownMinutes = 0,
+            DescriptionPageRequestsPerRun = 0,
+        };
+
+        await CreateService(new FakeProvider(), options, pages).PolishWorkspaceAsync(workspaceId);
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var listing = await db.Listings.SingleAsync(l => l.WorkspaceId == workspaceId);
+        Assert.Equal(["1000002", "1000002"], pages.Requested);
+        Assert.Equal("Full description from the LinkedIn page.", listing.Description);
+        Assert.Equal("https://media.licdn.com/company-logo-2.png", listing.CompanyLogo);
+        Assert.NotEqual("[]", listing.ScoreJson);
+    }
+
+    [Fact]
+    public async Task RecoverInterrupted_finishes_the_listings_a_stopped_scan_left_behind()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 10);
+        await using (var seed = await Factory().CreateDbContextAsync())
+        {
+            seed.Listings.Add(new Listing
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspaceId,
+                Source = "linkedin",
+                ExternalId = "li-1000001",
+                Title = "C# .NET Developer",
+                Company = "ACME",
+                JobUrl = "https://www.linkedin.com/jobs/view/1000001",
+                Status = "new",
+                ScoreJson = "[]",
+                FirstSeenAt = _time.GetUtcNow(),
+                LastSeenAt = _time.GetUtcNow(),
+                FirstRunId = runId,
+            });
+            await seed.SaveChangesAsync();
+        }
+        var pages = new FakeLinkedInPages(new Dictionary<string, LinkedInPageData>
+        {
+            ["1000001"] = new LinkedInPageData(
+                "Full description from the LinkedIn page.", "https://media.licdn.com/company-logo-1.png", null, null, null, null),
+        });
+        var options = new CrawlerOptions
+        {
+            LinkedInPageDelayMilliseconds = 0,
+            LinkedInPageBudgetSeconds = 0,
+            DescriptionPageRequestsPerRun = 0,
+        };
+
+        await CreateService(new FakeProvider(), options, pages).RecoverInterruptedAsync();
+
+        Listing? listing = null;
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            await using var poll = await Factory().CreateDbContextAsync();
+            listing = await poll.Listings.SingleAsync(l => l.WorkspaceId == workspaceId);
+            if (listing.ScoreJson != "[]" && !string.IsNullOrWhiteSpace(listing.Description)) break;
+            await Task.Delay(50);
+        }
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Equal("failed", run!.Status);
+        Assert.Equal("interrupted", run.Stage);
+        Assert.Contains("1000001", pages.Requested);
+        Assert.Equal("Full description from the LinkedIn page.", listing!.Description);
+        Assert.Equal("https://media.licdn.com/company-logo-1.png", listing.CompanyLogo);
+        Assert.NotEqual("[]", listing.ScoreJson);
+        Assert.True(listing.Score > 0);
     }
 
     [Fact]
@@ -361,7 +594,7 @@ public class ScanServiceTests : IAsyncLifetime
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 10);
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
             new Dictionary<string, int> { ["linkedin"] = 1 },
             [LinkedInJob(1)],
@@ -377,7 +610,7 @@ public class ScanServiceTests : IAsyncLifetime
                 "engineering",
                 "software development"),
         });
-        var options = new JobSpyOptions { SearchDelayMilliseconds = 0, DetailDelayMilliseconds = 0, LinkedInPageDelayMilliseconds = 0, LinkedInPageBudgetSeconds = 0 };
+        var options = new CrawlerOptions {  LinkedInPageDelayMilliseconds = 0, LinkedInPageBudgetSeconds = 0 };
 
         await CreateService(provider, options, pages).ExecuteRunAsync(workspaceId, runId);
 
@@ -400,17 +633,16 @@ public class ScanServiceTests : IAsyncLifetime
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 10);
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
-            new Dictionary<string, int> { ["linkedin"] = 3 },
-            Enumerable.Range(1, 3).Select(LinkedInJob).ToList(),
+            new Dictionary<string, int> { ["linkedin"] = 6 },
+            Enumerable.Range(1, 6).Select(LinkedInJob).ToList(),
             [],
             []);
         var pages = new FakeLinkedInPages([], LinkedInPageStatus.RateLimited);
-        var options = new JobSpyOptions
+        var options = new CrawlerOptions
         {
-            SearchDelayMilliseconds = 0,
-            DetailDelayMilliseconds = 0,
+            BatchParallelism = 2,
             LinkedInPageDelayMilliseconds = 0,
             LinkedInPageBudgetSeconds = 0,
             RateLimitRetryCount = 0,
@@ -418,13 +650,14 @@ public class ScanServiceTests : IAsyncLifetime
 
         await CreateService(provider, options, pages).ExecuteRunAsync(workspaceId, runId);
 
-        // The first 429 ends the page reading step instead of losing the listings found.
-        Assert.Single(pages.Requested);
+        // The first 429 ends the page reading step instead of losing the listings found: only the
+        // reads already in flight finish, the rest of the batch is left for the next scan.
+        Assert.InRange(pages.Requested.Count, 1, 2);
         await using var db = await Factory().CreateDbContextAsync();
         var run = await db.ScanRuns.FindAsync(runId);
         Assert.Equal("completed", run!.Status);
         Assert.Contains("LinkedIn stopped answering listing pages", run.IssuesJson);
-        Assert.Equal(3, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+        Assert.Equal(6, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
     }
 
     [Fact]
@@ -439,7 +672,7 @@ public class ScanServiceTests : IAsyncLifetime
                 var jobs = Enumerable.Range(1, 25).Select(n => LinkedInJob(n)).ToList();
                 // Stop the scan while the first page is in flight.
                 cancellation.Cancel();
-                return new JobSpySearchResponse(
+                return new CrawlerSearchResponse(
                     $"search-{request.SearchTerm}-{request.Offset}",
                     new Dictionary<string, int> { ["linkedin"] = jobs.Count },
                     jobs,
@@ -456,8 +689,11 @@ public class ScanServiceTests : IAsyncLifetime
         Assert.Equal("stopped", run.Stage);
         Assert.Null(run.Error);
         Assert.NotNull(run.FinishedAt);
-        // The listings already found are kept.
-        Assert.Equal(25, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+        // The listings already found are kept and carry their match score: a stopped scan never
+        // leaves raw previews behind.
+        var listings = await db.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync();
+        Assert.Equal(25, listings.Count);
+        Assert.All(listings, listing => Assert.NotEqual("[]", listing.ScoreJson));
     }
 
     [Fact]
@@ -476,7 +712,7 @@ public class ScanServiceTests : IAsyncLifetime
             SearchHandler = request =>
             {
                 var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
-                    .Select(n => new JobSpyJob
+                    .Select(n => new CrawlerJob
                     {
                         Id = $"li-{n}",
                         Site = "linkedin",
@@ -485,7 +721,7 @@ public class ScanServiceTests : IAsyncLifetime
                         Location = "Berlin, Germany",
                     })
                     .ToList();
-                return new JobSpySearchResponse(
+                return new CrawlerSearchResponse(
                     $"search-{request.Offset}",
                     new Dictionary<string, int> { ["linkedin"] = jobs.Count },
                     jobs,
@@ -496,13 +732,18 @@ public class ScanServiceTests : IAsyncLifetime
         provider.Details["li-1"] = "Description 1";
         provider.Details["li-2"] = "Description 2";
 
-        await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+        // Without proxies LinkedIn stops at one small batch, so the paging path is exercised with
+        // a bigger batch limit.
+        var options = new CrawlerOptions { LinkedInResultsPerRequest = 100, SearchBudgetMinutes = 0 };
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
         var csharpRequests = provider.SearchRequests.Where(request => request.SearchTerm == "C#").ToList();
-        Assert.Equal([0, 25], csharpRequests.Select(request => request.Offset).ToList());
-        Assert.All(provider.SearchRequests, request => Assert.Equal(25, request.ResultsWanted));
-        // Full records are read from the cached search of each page, five job ids per call.
-        Assert.Equal(["search-0", "search-25"], provider.DetailCalls.Select(call => call.SearchId).Distinct().ToList());
+        // One call asks for the term's whole LinkedIn batch (up to the proxy-free cap); the crawler
+        // pages the board itself and the provider reads the collected records back.
+        Assert.Equal([0], csharpRequests.Select(request => request.Offset).ToList());
+        Assert.Equal(50, csharpRequests[0].ResultsWanted);
+        // Full records are read from the cached search, five job ids per call.
+        Assert.Equal(["search-0"], provider.DetailCalls.Select(call => call.SearchId).Distinct().ToList());
         Assert.Equal(10, provider.DetailCalls.Count);
 
         await using var db = await Factory().CreateDbContextAsync();
@@ -516,10 +757,10 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteRun_stops_paging_a_term_when_pages_stop_adding_new_listings()
+    public async Task ExecuteRun_asks_a_term_once_per_board_even_when_the_batch_repeats_listings()
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 200);
-        JobSpyJob Job(int n) => new()
+        CrawlerJob Job(int n) => new()
         {
             Id = $"li-{n}",
             Site = "linkedin",
@@ -532,19 +773,11 @@ public class ScanServiceTests : IAsyncLifetime
             SearchHandler = request =>
             {
                 if (request.SearchTerm != "C#")
-                    return new JobSpySearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
-                var jobs = new List<JobSpyJob>();
-                if (request.Offset == 0)
-                {
-                    jobs.AddRange(Enumerable.Range(1, 25).Select(Job));
-                }
-                else
-                {
-                    jobs.AddRange(Enumerable.Range(1, 23).Select(Job));
-                    jobs.AddRange(Enumerable.Range(request.Offset + 1, 2).Select(Job));
-                }
-                return new JobSpySearchResponse(
-                    $"search-{request.Offset}",
+                    return new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
+                // Overlapping terms and drifting board pages repeat the same postings.
+                var jobs = Enumerable.Range(1, 25).Select(Job).ToList();
+                return new CrawlerSearchResponse(
+                    "search-csharp",
                     new Dictionary<string, int> { ["linkedin"] = jobs.Count },
                     jobs,
                     [],
@@ -552,14 +785,253 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 200, SearchBudgetMinutes = 0 })
+            .ExecuteRunAsync(workspaceId, runId);
 
-        // Two low-yield pages in a row end this term; a single one is tolerated while the next
-        // page can still add new listings.
-        var csharpRequests = provider.SearchRequests.Where(request => request.SearchTerm == "C#").ToList();
-        Assert.Equal([0, 25, 50], csharpRequests.Select(request => request.Offset).ToList());
+        // A batch that comes back short ends that term on the board instead of paging forever.
+        Assert.Single(provider.SearchRequests, request => request.SearchTerm == "C#");
         await using var db = await Factory().CreateDbContextAsync();
-        Assert.Equal(29, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+        Assert.Equal(25, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+    }
+
+    [Fact]
+    public async Task ExecuteRun_pages_indeed_in_small_batches_without_detail_calls()
+    {
+        // Indeed is crawled like LinkedIn now: a 40-job term is two 20-job batches, each saved
+        // right away, and complete records need no get_job_details round trips.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 40, boards: ["indeed"]);
+        var provider = new FakeProvider
+        {
+            SearchHandler = request =>
+            {
+                if (request.SearchTerm != "C#")
+                    return new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
+                var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
+                    .Select(n => new CrawlerJob
+                    {
+                        Id = $"ind-{n}",
+                        Site = "indeed",
+                        Title = $"C# Developer {n}",
+                        Company = $"ACME {n}",
+                        Location = "Berlin, Germany",
+                        Description = "C# and .NET every day.",
+                    }).ToList();
+                return new CrawlerSearchResponse(
+                    $"search-{request.Offset}",
+                    new Dictionary<string, int> { ["indeed"] = jobs.Count },
+                    jobs,
+                    [],
+                    []) { Complete = true };
+            },
+        };
+
+        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 20 })
+            .ExecuteRunAsync(workspaceId, runId);
+
+        var requests = provider.SearchRequests.Where(r => r.SearchTerm == "C#").ToList();
+        Assert.Equal(2, requests.Count);
+        Assert.Equal([20, 20], requests.Select(r => r.ResultsWanted));
+        Assert.Equal([0, 20], requests.Select(r => r.Offset));
+        Assert.Empty(provider.DetailCalls);
+        await using var db = await Factory().CreateDbContextAsync();
+        Assert.Equal(40, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Contains("40 jobs returned in 2 batches", run!.IssuesJson);
+    }
+
+    [Fact]
+    public async Task ExecuteRun_pages_xing_in_small_batches_and_retries_a_429()
+    {
+        // Xing follows the LinkedIn batch rules: two 20-job batches for a 40-job term, and a
+        // 429 is waited out and the same batch asked again.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 40, boards: ["xing"]);
+        var xingCalls = 0;
+        var provider = new FakeProvider
+        {
+            SearchHandler = request =>
+            {
+                if (request.SearchTerm != "C#")
+                    return new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
+                xingCalls++;
+                if (xingCalls == 1)
+                    return new CrawlerSearchResponse(
+                        "search-429",
+                        new(),
+                        [],
+                        new Dictionary<string, string> { ["xing"] = "response status code 429 (blocked: use a proxy)" },
+                        []);
+                var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
+                    .Select(n => new CrawlerJob
+                    {
+                        Id = $"xing-{n}",
+                        Site = "xing",
+                        Title = $"C# Developer {n}",
+                        Company = $"ACME {n}",
+                        Location = "Berlin, Germany",
+                    }).ToList();
+                return new CrawlerSearchResponse(
+                    $"search-{request.Offset}",
+                    new Dictionary<string, int> { ["xing"] = jobs.Count },
+                    jobs,
+                    [],
+                    []) { Complete = true };
+            },
+        };
+        var options = new CrawlerOptions
+        {
+            LinkedInResultsPerRequest = 20,
+            RateLimitRetryDelaySeconds = 0,
+            RateLimitCooldownMinutes = 0,
+        };
+
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
+
+        var requests = provider.SearchRequests.Where(r => r.SearchTerm == "C#").ToList();
+        Assert.Equal(3, requests.Count);
+        Assert.Equal([20, 20, 20], requests.Select(r => r.ResultsWanted));
+        Assert.Equal([0, 0, 20], requests.Select(r => r.Offset));
+        await using var db = await Factory().CreateDbContextAsync();
+        Assert.Equal(40, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Contains("40 jobs returned in 2 batches", run!.IssuesJson);
+    }
+
+    [Fact]
+    public async Task ExecuteRun_asks_parallel_batches_of_a_term_at_the_same_time()
+    {
+        // Indeed has no rate limit: a 80-result term in 20-job batches asks all four batches at
+        // once instead of waiting for each one in turn.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["indeed"]);
+        var active = 0;
+        var maxActive = 0;
+        var started = 0;
+        // The gate opens once four batches are in flight (or after a timeout, so a sequential
+        // scan fails the assertion instead of hanging).
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new FakeProvider
+        {
+            AsyncSearchHandler = async (request, cancellationToken) =>
+            {
+                var running = Interlocked.Increment(ref active);
+                InterlockedMax(ref maxActive, running);
+                if (request.SearchTerm == "C#" && Interlocked.Increment(ref started) == 4) gate.TrySetResult();
+                await Task.WhenAny(gate.Task, Task.Delay(1500, cancellationToken));
+                Interlocked.Decrement(ref active);
+                if (request.SearchTerm != "C#") return new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
+                var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
+                    .Select(n => new CrawlerJob
+                    {
+                        Id = $"ind-{n}",
+                        Site = "indeed",
+                        Title = $"C# Developer {n}",
+                        Company = $"ACME {n}",
+                        Location = "Berlin, Germany",
+                        Description = "C# and .NET every day.",
+                    }).ToList();
+                return new CrawlerSearchResponse(
+                    $"search-{request.Offset}",
+                    new Dictionary<string, int> { ["indeed"] = jobs.Count },
+                    jobs,
+                    [],
+                    []) { Complete = true };
+            },
+        };
+
+        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 20, SearchBudgetMinutes = 0 })
+            .ExecuteRunAsync(workspaceId, runId);
+
+        Assert.Equal(4, maxActive);
+        var requests = provider.SearchRequests.Where(r => r.SearchTerm == "C#").ToList();
+        Assert.Equal([0, 20, 40, 60], requests.Select(r => r.Offset).OrderBy(offset => offset).ToList());
+        await using var db = await Factory().CreateDbContextAsync();
+        Assert.Equal(80, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+    }
+
+    [Fact]
+    public async Task ExecuteRun_keeps_rate_limited_boards_sequential_without_proxies()
+    {
+        // LinkedIn answers HTTP 429 per IP address: without proxies its batches wait for each
+        // other even when parallel batches are configured.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["linkedin"]);
+        var active = 0;
+        var maxActive = 0;
+        var provider = new FakeProvider
+        {
+            AsyncSearchHandler = async (request, cancellationToken) =>
+            {
+                var running = Interlocked.Increment(ref active);
+                InterlockedMax(ref maxActive, running);
+                await Task.Delay(30, cancellationToken);
+                Interlocked.Decrement(ref active);
+                if (request.SearchTerm != "C#") return new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
+                var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
+                    .Select(n => new CrawlerJob
+                    {
+                        Id = $"li-{n}",
+                        Site = "linkedin",
+                        Title = $"C# Developer {n}",
+                        Company = $"ACME {n}",
+                        Location = "Berlin, Germany",
+                        Description = "C# and .NET every day.",
+                    }).ToList();
+                return new CrawlerSearchResponse(
+                    $"search-{request.Offset}",
+                    new Dictionary<string, int> { ["linkedin"] = jobs.Count },
+                    jobs,
+                    [],
+                    []) { Complete = true };
+            },
+        };
+
+        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 20, BatchParallelism = 4, SearchBudgetMinutes = 0 })
+            .ExecuteRunAsync(workspaceId, runId);
+
+        Assert.Equal(1, maxActive);
+        await using var db = await Factory().CreateDbContextAsync();
+        Assert.Equal(80, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref target);
+            if (current >= value || Interlocked.CompareExchange(ref target, value, current) == current) return;
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRun_reads_several_linkedin_pages_at_the_same_time()
+    {
+        // The listing pages of one batch are read side by side (one read per configured slot), so a
+        // batch of 10 finishes in a few paced gaps instead of ten.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 10);
+        var provider = new FakeProvider();
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
+            "search-1",
+            new Dictionary<string, int> { ["linkedin"] = 10 },
+            Enumerable.Range(1, 10).Select(LinkedInJob).ToList(),
+            [],
+            []);
+        var pages = new FakeLinkedInPages(Enumerable.Range(1, 10).ToDictionary(
+                n => (1000000 + n).ToString(),
+                n => new LinkedInPageData($"Page description {n}", $"https://media.licdn.com/company-logo-{n}.png", null, null, null, null)))
+        {
+            DelayMilliseconds = 60,
+        };
+
+        await CreateService(provider, new CrawlerOptions
+        {
+            BatchParallelism = 4,
+            LinkedInPageDelayMilliseconds = 0,
+            LinkedInPageBudgetSeconds = 0,
+            RateLimitRetryCount = 0,
+        }, pages).ExecuteRunAsync(workspaceId, runId);
+
+        Assert.Equal(4, pages.MaxActive);
+        Assert.Equal(10, pages.Requested.Count);
+        await using var db = await Factory().CreateDbContextAsync();
+        Assert.Equal(10, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
     }
 
     [Fact]
@@ -567,12 +1039,12 @@ public class ScanServiceTests : IAsyncLifetime
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync();
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
             new Dictionary<string, int> { ["linkedin"] = 2 },
             [
-                new JobSpyJob { Id = "li-1", Site = "linkedin", Title = "C# .NET Developer", Company = "ACME", Location = "Berlin, Germany" },
-                new JobSpyJob { Id = "li-2", Site = "linkedin", Title = "PHP Developer", Company = "Beta", Location = "Berlin, Germany" },
+                new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# .NET Developer", Company = "ACME", Location = "Berlin, Germany" },
+                new CrawlerJob { Id = "li-2", Site = "linkedin", Title = "PHP Developer", Company = "Beta", Location = "Berlin, Germany" },
             ],
             [],
             []);
@@ -594,7 +1066,7 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteRun_reuses_proven_terms_and_skips_terms_that_never_matched()
+    public async Task ExecuteRun_searches_only_the_typed_terms_and_adds_no_proven_ones()
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync();
         await using (var db = await Factory().CreateDbContextAsync())
@@ -622,23 +1094,23 @@ public class ScanServiceTests : IAsyncLifetime
             await db.SaveChangesAsync();
         }
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new JobSpySearchResponse(
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
             "search-1",
             new Dictionary<string, int> { ["linkedin"] = 1 },
-            [new JobSpyJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+            [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
             [],
             []);
 
         await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
 
         var searched = provider.SearchRequests.Select(request => request.SearchTerm).ToList();
-        Assert.Equal("C#", searched[0]);
-        Assert.Equal("AI Engineer", searched[1]);
-        Assert.DoesNotContain(searched, term => string.Equals(term, "Softwareentwickler", StringComparison.OrdinalIgnoreCase));
+        // Only the typed keyword is asked for: a proven term from an earlier scan is never added
+        // to the plan, and a term that never matched is not asked for either.
+        Assert.Equal(["C#"], searched);
 
         await using var check = await Factory().CreateDbContextAsync();
         var proven = await check.ScanTermStats.SingleAsync(row => row.WorkspaceId == workspaceId && row.TermKey == "ai engineer");
-        Assert.Equal(3, proven.Runs);
+        Assert.Equal(2, proven.Runs);
         Assert.Equal(4, proven.Strong);
         Assert.Equal(0, proven.LastFound);
     }
@@ -651,29 +1123,47 @@ public class ScanServiceTests : IAsyncLifetime
         {
             SearchHandler = request =>
             {
+                // Each board is asked on its own call: LinkedIn answers with one job, Indeed
+                // times out once and is retried on the next term.
                 if (request.SearchTerm == "C#")
                 {
+                    if (request.Sites.Contains("indeed"))
+                    {
+                        return new CrawlerSearchResponse(
+                            "search-csharp-indeed",
+                            new Dictionary<string, int>(),
+                            [],
+                            new Dictionary<string, string> { ["indeed"] = "read operation timed out" },
+                            []);
+                    }
                     Assert.Contains("linkedin", request.Sites);
-                    Assert.Contains("indeed", request.Sites);
-                    return new JobSpySearchResponse(
+                    return new CrawlerSearchResponse(
                         "search-csharp",
                         new Dictionary<string, int> { ["linkedin"] = 1 },
-                        [new JobSpyJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
-                        new Dictionary<string, string> { ["indeed"] = "read operation timed out" },
+                        [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                        [],
                         []);
                 }
                 if (request.SearchTerm == ".NET")
                 {
                     // One transient board error must not drop Indeed for the rest of the scan.
-                    Assert.Contains("indeed", request.Sites);
-                    return new JobSpySearchResponse(
-                        "search-dotnet",
-                        new Dictionary<string, int> { ["indeed"] = 1 },
-                        [new JobSpyJob { Id = "in-1", Site = "indeed", Title = ".NET Developer", Company = "Beta", Location = "Berlin, Germany" }],
-                        new Dictionary<string, string>(),
-                        new Dictionary<string, List<string>>());
+                    if (request.Sites.Contains("indeed"))
+                    {
+                        return new CrawlerSearchResponse(
+                            "search-dotnet",
+                            new Dictionary<string, int> { ["indeed"] = 1 },
+                            [new CrawlerJob { Id = "in-1", Site = "indeed", Title = ".NET Developer", Company = "Beta", Location = "Berlin, Germany" }],
+                            new Dictionary<string, string>(),
+                            new Dictionary<string, List<string>>());
+                    }
+                    return new CrawlerSearchResponse(
+                        "search-dotnet-linkedin",
+                        new Dictionary<string, int>(),
+                        [],
+                        [],
+                        []);
                 }
-                return new JobSpySearchResponse(
+                return new CrawlerSearchResponse(
                     $"search-{request.SearchTerm}",
                     new Dictionary<string, int>(),
                     [],
@@ -695,7 +1185,280 @@ public class ScanServiceTests : IAsyncLifetime
         Assert.Contains(provider.SearchRequests, request => request.SearchTerm == ".NET" && request.Sites.Contains("indeed"));
     }
 
-    private static JobSpyJob LinkedInJob(int n) => new()
+    [Fact]
+    public async Task ExecuteRun_caps_linkedin_batches_without_proxies_and_reports_each_batch()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 1000);
+        var provider = new FakeProvider
+        {
+            SearchHandler = request => request.SearchTerm == "C#"
+                ? new CrawlerSearchResponse(
+                    "search-linkedin",
+                    new Dictionary<string, int> { ["linkedin"] = 2 },
+                    [LinkedInJob(1), LinkedInJob(2)],
+                    [],
+                    [])
+                : new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []),
+        };
+        var options = new CrawlerOptions { LinkedInResultsPerRequest = 100, SearchBudgetMinutes = 0 };
+
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
+
+        var request = Assert.Single(provider.SearchRequests, r => r.SearchTerm == "C#");
+        // LinkedIn's guest search answers 429 after a burst of page reads, so without proxies one
+        // batch of the configured size is asked for instead of the whole 1000-job term.
+        Assert.Equal(100, request.ResultsWanted);
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Equal("completed", run!.Status);
+        Assert.Contains("\"severity\":\"success\"", run.IssuesJson);
+        Assert.Contains("2 jobs returned of 100 requested", run.IssuesJson);
+    }
+
+    [Fact]
+    public async Task ExecuteRun_pages_a_linkedin_term_in_small_batches_up_to_results_per_term()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 100);
+        var provider = new FakeProvider
+        {
+            SearchHandler = request =>
+            {
+                var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
+                    .Select(LinkedInJob)
+                    .ToList();
+                return new CrawlerSearchResponse(
+                    $"search-{request.SearchTerm}-{request.Offset}",
+                    new Dictionary<string, int> { ["linkedin"] = jobs.Count },
+                    jobs,
+                    [],
+                    []);
+            },
+        };
+        var options = new CrawlerOptions { LinkedInResultsPerRequest = 25, SearchBudgetMinutes = 0 };
+
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
+
+        // One call asks for one small batch and the scan keeps paging the term until the workspace's
+        // results-per-term target is reached, so each batch lands in the feed while the scan runs.
+        var requests = provider.SearchRequests.Where(r => r.SearchTerm == "C#").ToList();
+        Assert.Equal(4, requests.Count);
+        Assert.All(requests, request => Assert.Equal(25, request.ResultsWanted));
+        Assert.Equal([0, 25, 50, 75], requests.Select(request => request.Offset).ToList());
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Equal("completed", run!.Status);
+        Assert.Equal(100, run.FoundCount);
+        // The report keeps one running success row for the board and term, not one row per batch.
+        Assert.Single(run.IssuesJson.Split("\"severity\":\"success\"").Skip(1));
+        Assert.Contains("100 jobs returned in 4 batches.", run.IssuesJson);
+    }
+
+    [Fact]
+    public async Task ExecuteRun_reports_a_linkedin_429_and_keeps_the_jobs_it_got()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 1000);
+        var provider = new FakeProvider
+        {
+            SearchHandler = request => request.SearchTerm == "C#"
+                ? new CrawlerSearchResponse(
+                    "search-linkedin",
+                    new Dictionary<string, int> { ["linkedin"] = 28 },
+                    Enumerable.Range(1, 28).Select(LinkedInJob).ToList(),
+                    new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
+                    [])
+                : new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []),
+        };
+        var options = new CrawlerOptions
+        {
+            LinkedInResultsPerRequest = 100,
+            SearchBudgetMinutes = 0,
+            RateLimitRetryCount = 0,
+        };
+
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(runId);
+        // The 429 is in the reports with the number of jobs that survived, so a short feed is explained.
+        Assert.Equal("partial", run!.Status);
+        Assert.Contains("\"severity\":\"error\"", run.IssuesJson);
+        Assert.Contains("429", run.IssuesJson);
+        Assert.Contains("28 jobs from this batch were kept", run.IssuesJson);
+        Assert.Equal(28, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+    }
+
+    [Fact]
+    public async Task ExecuteRun_drops_listings_whose_text_names_none_of_the_search_keywords()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        var provider = new FakeProvider();
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
+            "search-1",
+            new Dictionary<string, int> { ["linkedin"] = 3 },
+            [
+                new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "Backend Engineer", Company = "ACME", Location = "Berlin, Germany" },
+                new CrawlerJob { Id = "li-2", Site = "linkedin", Title = "Sales Manager", Company = "Other", Location = "Berlin, Germany" },
+                new CrawlerJob { Id = "li-3", Site = "linkedin", Title = "C# Developer", Company = "Third", Location = "Berlin, Germany" },
+            ],
+            [],
+            []);
+        provider.Details["li-1"] = "You build services with C# and .NET every day.";
+        provider.Details["li-2"] = "You sell our products to new customers.";
+        provider.Details["li-3"] = "You build desktop tools.";
+
+        await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var ids = await db.Listings.Where(l => l.WorkspaceId == workspaceId).Select(l => l.ExternalId).ToListAsync();
+        // li-1 names C# in its posting text, li-3 in its title; li-2 mentions neither.
+        Assert.Equal(["li-1", "li-3"], ids.OrderBy(id => id, StringComparer.Ordinal).ToList());
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Contains("dropped because neither the title nor the posting text", run!.IssuesJson);
+    }
+
+    [Fact]
+    public async Task RetryNow_cuts_the_pause_and_the_slow_down_note_carries_the_deadline()
+    {
+        var (workspaceId, _) = await SeedWorkspaceAsync();
+        var provider = new FakeProvider();
+        var calls = 0;
+        provider.SearchHandler = request =>
+        {
+            calls++;
+            return calls == 1
+                ? new CrawlerSearchResponse(
+                    "search-failed",
+                    new Dictionary<string, int>(),
+                    [],
+                    new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
+                    [])
+                : new CrawlerSearchResponse(
+                    "search-ok",
+                    new Dictionary<string, int> { ["linkedin"] = 1 },
+                    [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                    [],
+                    []);
+        };
+        var options = new CrawlerOptions
+        {
+            RateLimitRetryCount = 1,
+            RateLimitRetryDelaySeconds = 30,
+            RateLimitCooldownMinutes = 0,
+        };
+        var service = CreateService(provider, options);
+        var started = await service.StartScanAsync(workspaceId, "manual");
+
+        string issues = "";
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            await using var check = await Factory().CreateDbContextAsync();
+            var current = await check.ScanRuns.AsNoTracking().FirstOrDefaultAsync(r => r.Id == started.Id);
+            issues = current?.IssuesJson ?? "";
+            // The pause shows the retry deadline so the desk can count down to it; Retry now ends it.
+            if (issues.Contains("slow down", StringComparison.Ordinal) && service.RetryNow(workspaceId)) break;
+            await Task.Delay(25);
+        }
+
+        Assert.Contains("\"retryAt\"", issues);
+        Assert.Contains("\"retrySeconds\":30", issues);
+        await WaitForRunAsync(started.Id);
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(started.Id);
+        Assert.Equal("completed", run!.Status);
+        Assert.Contains("\"severity\":\"success\"", run.IssuesJson);
+        Assert.DoesNotContain("\"severity\":\"error\"", run.IssuesJson);
+    }
+
+    [Fact]
+    public async Task SkipBoard_drops_the_rate_limited_board_and_keeps_scanning_the_others()
+    {
+        var (workspaceId, _) = await SeedWorkspaceAsync(boards: ["linkedin", "indeed"]);
+        var provider = new FakeProvider
+        {
+            SearchHandler = request => request.Sites.Contains("linkedin")
+                ? new CrawlerSearchResponse(
+                    "search-failed",
+                    new Dictionary<string, int>(),
+                    [],
+                    new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
+                    [])
+                : new CrawlerSearchResponse(
+                    "search-indeed",
+                    new Dictionary<string, int> { ["indeed"] = 1 },
+                    [new CrawlerJob { Id = "in-1", Site = "indeed", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                    [],
+                    []),
+        };
+        var options = new CrawlerOptions
+        {
+            RateLimitRetryCount = 2,
+            RateLimitRetryDelaySeconds = 30,
+            RateLimitCooldownMinutes = 0,
+        };
+        var service = CreateService(provider, options);
+        var started = await service.StartScanAsync(workspaceId, "manual");
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && !service.SkipBoard(workspaceId, "linkedin")) await Task.Delay(25);
+
+        await WaitForRunAsync(started.Id);
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(started.Id);
+        // Linkedin never came back, so the run closes as partial, but Indeed was still searched.
+        Assert.Equal("partial", run!.Status);
+        Assert.Contains("Skipped for the rest of this scan", run.IssuesJson);
+        Assert.Contains("\"severity\":\"success\",\"board\":\"indeed\"", run.IssuesJson);
+        var listings = await db.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync();
+        Assert.All(listings, listing => Assert.Equal("indeed", listing.Source));
+    }
+
+    private async Task WaitForRunAsync(Guid runId)
+    {
+        for (var attempt = 0; attempt < 400; attempt++)
+        {
+            await using var db = await Factory().CreateDbContextAsync();
+            var run = await db.ScanRuns.AsNoTracking().FirstOrDefaultAsync(r => r.Id == runId);
+            if (run is not null && run.Status != "running") return;
+            await Task.Delay(25);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRun_reports_a_tool_failure_in_plain_words()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        var provider = new ThrowingProvider(new CrawlerException(
+            "Error executing tool search_jobs: linkedin: HTTPSConnectionPool(host='www.linkedin.com', port=443): " +
+            "Max retries exceeded with url: /jobs-guest/jobs/api/seeMoreJobPostings/search (Caused by " +
+            "ProxyError('Unable to connect to proxy', OSError('Tunnel connection failed: 500')))"));
+
+        await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Contains("The proxy did not answer", run!.IssuesJson);
+        // The Python traceback stays out of the report the desk shows.
+        Assert.DoesNotContain("HTTPSConnectionPool", run.IssuesJson);
+    }
+
+    private sealed class ThrowingProvider(CrawlerException error) : ICrawlerSearchProvider
+    {
+        public Task<CrawlerInfo> PingAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new CrawlerInfo("direct", "1.0.0"));
+
+        public Task<CrawlerSearchResponse> SearchAsync(CrawlerSearchRequest request, CancellationToken cancellationToken = default) =>
+            throw error;
+
+        public Task<CrawlerDetailsResponse> GetDetailsAsync(
+            string searchId,
+            IReadOnlyList<string> jobIds,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new CrawlerDetailsResponse([], []));
+    }
+
+    private static CrawlerJob LinkedInJob(int n) => new()
     {
         Id = $"li-{1000000 + n}",
         Site = "linkedin",
@@ -712,38 +1475,75 @@ public class ScanServiceTests : IAsyncLifetime
         LinkedInPageStatus status = LinkedInPageStatus.Ok)
         : LinkedInJobPageClient(NullLogger<LinkedInJobPageClient>.Instance)
     {
-        public List<string> Requested { get; } = [];
+        private readonly Lock gate = new();
+        private readonly List<string> requested = [];
+        private int active;
+        private int maxActive;
 
-        public override Task<LinkedInPageResult> FetchAsync(string jobId, CancellationToken cancellationToken = default)
+        /// <summary>Job ids in read order. Several pages are read at once, so the list is guarded.</summary>
+        public List<string> Requested
         {
-            Requested.Add(jobId);
-            if (status != LinkedInPageStatus.Ok)
-                return Task.FromResult(new LinkedInPageResult(status, null, "HTTP 429"));
-            return Task.FromResult(pages.TryGetValue(jobId, out var data)
-                ? new LinkedInPageResult(LinkedInPageStatus.Ok, data)
-                : new LinkedInPageResult(LinkedInPageStatus.NotFound, null, "HTTP 404"));
+            get
+            {
+                lock (gate) return [.. requested];
+            }
+        }
+
+        /// <summary>How long one page read takes, so parallel reads can be told apart.</summary>
+        public int DelayMilliseconds { get; set; }
+
+        /// <summary>Most page reads that were in flight at the same time.</summary>
+        public int MaxActive => Volatile.Read(ref maxActive);
+
+        /// <summary>Answers the first <see cref="RateLimitedCalls"/> reads with HTTP 429.</summary>
+        public int RateLimitedCalls { get; set; }
+
+        public override async Task<LinkedInPageResult> FetchAsync(string jobId, CancellationToken cancellationToken = default)
+        {
+            InterlockedMax(ref maxActive, Interlocked.Increment(ref active));
+            try
+            {
+                if (DelayMilliseconds > 0) await Task.Delay(DelayMilliseconds, cancellationToken);
+                int count;
+                lock (gate)
+                {
+                    requested.Add(jobId);
+                    count = requested.Count;
+                }
+                if (status != LinkedInPageStatus.Ok || count <= RateLimitedCalls)
+                    return new LinkedInPageResult(status == LinkedInPageStatus.Ok ? LinkedInPageStatus.RateLimited : status, null, "HTTP 429");
+                return pages.TryGetValue(jobId, out var data)
+                    ? new LinkedInPageResult(LinkedInPageStatus.Ok, data)
+                    : new LinkedInPageResult(LinkedInPageStatus.NotFound, null, "HTTP 404");
+            }
+            finally
+            {
+                Interlocked.Decrement(ref active);
+            }
         }
     }
 
-    private sealed class FakeProvider : IJobSpySearchProvider
+    private sealed class FakeProvider : ICrawlerSearchProvider
     {
-        public Dictionary<string, JobSpySearchResponse> SearchResults { get; } = [];
+        public Dictionary<string, CrawlerSearchResponse> SearchResults { get; } = [];
         public Dictionary<string, string> Details { get; } = [];
         public List<string> DetailRequests { get; } = [];
-        public List<JobSpySearchRequest> SearchRequests { get; } = [];
+        public List<CrawlerSearchRequest> SearchRequests { get; } = [];
         public List<DetailCall> DetailCalls { get; } = [];
-        public Func<JobSpySearchRequest, JobSpySearchResponse>? SearchHandler { get; set; }
+        public Func<CrawlerSearchRequest, CrawlerSearchResponse>? SearchHandler { get; set; }
+        public Func<CrawlerSearchRequest, CancellationToken, Task<CrawlerSearchResponse>>? AsyncSearchHandler { get; set; }
 
-        public Task<McpServerInfo> PingAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(new McpServerInfo("jobspy", "1.5.0"));
+        public Task<CrawlerInfo> PingAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new CrawlerInfo("direct", "1.0.0"));
 
-        public Task<JobSpySearchResponse> SearchAsync(JobSpySearchRequest request, CancellationToken cancellationToken = default)
+        public Task<CrawlerSearchResponse> SearchAsync(CrawlerSearchRequest request, CancellationToken cancellationToken = default)
         {
             SearchRequests.Add(request);
+            if (AsyncSearchHandler is not null) return AsyncSearchHandler(request, cancellationToken);
             if (SearchHandler is not null) return Task.FromResult(SearchHandler(request));
             if (SearchResults.TryGetValue(request.SearchTerm, out var result)) return Task.FromResult(result);
             // The planner adds expansion terms next to the keywords; only seeded ones have results.
-            return Task.FromResult(new JobSpySearchResponse(
+            return Task.FromResult(new CrawlerSearchResponse(
                 $"search-{request.SearchTerm}",
                 new Dictionary<string, int>(),
                 [],
@@ -751,7 +1551,7 @@ public class ScanServiceTests : IAsyncLifetime
                 []));
         }
 
-        public Task<JobSpyDetailsResponse> GetDetailsAsync(
+        public Task<CrawlerDetailsResponse> GetDetailsAsync(
             string searchId,
             IReadOnlyList<string> jobIds,
             CancellationToken cancellationToken = default)
@@ -760,10 +1560,10 @@ public class ScanServiceTests : IAsyncLifetime
             DetailCalls.Add(new DetailCall(searchId, jobIds.ToList()));
             var jobs = jobIds
                 .Where(Details.ContainsKey)
-                .Select(id => new JobSpyJob { Id = id, Description = Details[id] })
+                .Select(id => new CrawlerJob { Id = id, Description = Details[id] })
                 .ToList();
             var missing = jobIds.Where(id => !Details.ContainsKey(id)).ToList();
-            return Task.FromResult(new JobSpyDetailsResponse(jobs, missing));
+            return Task.FromResult(new CrawlerDetailsResponse(jobs, missing));
         }
     }
 }

@@ -29,8 +29,9 @@ public class ScoreEngineTests
         string? jobLevel = null,
         decimal? min = null,
         decimal? max = null,
-        string? currency = null) =>
-        new(title, "ACME", location, description, isRemote, "fulltime", jobLevel, posted ?? Today, min, max, currency);
+        string? currency = null,
+        string company = "ACME") =>
+        new(title, company, location, description, isRemote, "fulltime", jobLevel, posted ?? Today, min, max, currency);
 
     [Fact]
     public void Perfect_listing_scores_high()
@@ -54,7 +55,7 @@ public class ScoreEngineTests
 
         var skills = result.Lines.Single(line => line.Key == "skills");
         Assert.Equal(0, skills.Ratio);
-        Assert.Contains("None of the listed skills found", skills.Note);
+        Assert.Contains("asks for none of the skills", skills.Note);
     }
 
     [Fact]
@@ -78,6 +79,36 @@ public class ScoreEngineTests
         Assert.Equal(0, result.Total);
         Assert.Single(result.Lines);
         Assert.Equal("exclude", result.Lines[0].Key);
+    }
+
+    [Fact]
+    public void Excluded_description_keywords_drop_listing_to_zero()
+    {
+        var profile = (Profile() with { ExcludeDescription = "No PHP or Salesforce, avoid consulting agencies" }).Normalized();
+
+        var php = _engine.Score(Listing(description: "C# role with some PHP maintenance"), profile, Today);
+        var agency = _engine.Score(Listing(description: "C# developer at a consulting agency"), profile, Today);
+        var clean = _engine.Score(Listing(description: "C# developer building .NET services"), profile, Today);
+
+        Assert.True(php.Excluded);
+        Assert.True(agency.Excluded);
+        Assert.False(clean.Excluded);
+    }
+
+    [Fact]
+    public void Seniority_exclusions_only_drop_listings_whose_title_or_level_says_so()
+    {
+        var profile = (Profile() with { ExcludeDescription = "No junior or internship roles" }).Normalized();
+
+        var seniorMentoring = _engine.Score(
+            Listing(title: "Senior MES Engineer", description: "You mentor junior engineers."), profile, Today);
+        var juniorTitle = _engine.Score(Listing(title: "Junior MES Engineer", description: "C#, .NET and SQL."), profile, Today);
+        var juniorLevel = _engine.Score(Listing(title: "MES Engineer", jobLevel: "Junior", description: "C#, .NET and SQL."), profile, Today);
+
+        Assert.False(seniorMentoring.Excluded);
+        Assert.True(juniorTitle.Excluded);
+        Assert.Equal("junior", juniorTitle.ExcludedBy);
+        Assert.True(juniorLevel.Excluded);
     }
 
     [Fact]
@@ -164,6 +195,46 @@ public class ScoreEngineTests
     }
 
     [Fact]
+    public void Keyword_in_the_job_title_counts_more_than_one_only_in_the_description()
+    {
+        var profile = Profile().Normalized();
+        var context = new ScoreContext(Keywords: ["Docker"]);
+        var inTitle = _engine.Score(Listing(title: "Docker Developer"), profile, Today, context);
+        var inDescription = _engine.Score(Listing(title: "C# .NET Developer", description: "We build with C#, .NET and Docker."), profile, Today, context);
+
+        Assert.Equal(1.0, inTitle.Lines.Single(line => line.Key == "keywords").Ratio);
+        Assert.Equal(0.8, inDescription.Lines.Single(line => line.Key == "keywords").Ratio);
+        Assert.Contains("in the title", inTitle.Lines.Single(line => line.Key == "keywords").Note);
+        Assert.Contains("in the description", inDescription.Lines.Single(line => line.Key == "keywords").Note);
+    }
+
+    [Fact]
+    public void Company_and_location_do_not_count_as_title_or_description_matches()
+    {
+        var profile = Profile().Normalized();
+        var context = new ScoreContext(Keywords: ["Berlin", "Contoso"]);
+        var listing = Listing(title: "C# .NET Developer", location: "Berlin, Germany", company: "Contoso");
+
+        var result = _engine.Score(listing, profile, Today, context);
+
+        var keywords = result.Lines.Single(line => line.Key == "keywords");
+        Assert.Equal(0, keywords.Ratio);
+        Assert.Contains("title or description", keywords.Note);
+    }
+
+    [Fact]
+    public void Unread_posting_text_is_noted_when_keywords_do_not_match()
+    {
+        var profile = Profile().Normalized();
+        var context = new ScoreContext(Keywords: ["Docker"]);
+        var listing = Listing(title: "C# .NET Developer", description: null);
+
+        var result = _engine.Score(listing, profile, Today, context);
+
+        Assert.Contains("not been read yet", result.Lines.Single(line => line.Key == "keywords").Note);
+    }
+
+    [Fact]
     public void Resume_skills_are_scored_when_the_profile_does_not_list_them()
     {
         var profile = (Profile() with { Skills = ["C#"] }).Normalized();
@@ -174,7 +245,7 @@ public class ScoreEngineTests
         Assert.Equal(0, plain.Lines.Single(line => line.Key == "skills").Ratio);
         var skills = withCv.Lines.Single(line => line.Key == "skills");
         Assert.True(skills.Ratio > 0);
-        Assert.Contains("from the CV", skills.Note);
+        Assert.Contains("from the resume text", skills.Note);
         Assert.True(withCv.Total > plain.Total, $"with CV {withCv.Total} vs plain {plain.Total}");
     }
 

@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Applications;
 using AgentJob.Api.Features.Assistant;
@@ -10,7 +13,7 @@ using AgentJob.Api.Features.Notifications;
 using AgentJob.Api.Features.Profiles;
 using AgentJob.Api.Features.Scoring;
 using AgentJob.Api.Features.Settings;
-using AgentJob.Api.JobSpy;
+using AgentJob.Api.Crawler;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -20,21 +23,64 @@ public sealed class ScanSetupException(string message) : Exception(message);
 
 public sealed class ScanService(
     IDbContextFactory<AgentJobDb> dbFactory,
-    IJobSpySearchProvider provider,
+    ICrawlerSearchProvider provider,
     ScoreEngine scorer,
     TimeProvider time,
     ILogger<ScanService> logger,
     TelegramNotifier? telegram = null,
     SettingsService? settings = null,
-    IOptions<JobSpyOptions>? jobSpyOptions = null,
+    IOptions<CrawlerOptions>? crawlerOptions = null,
     AiAssistantService? assistant = null,
     LinkedInJobPageClient? linkedInPages = null,
-    CompanyLogoService? companyLogos = null)
+    CompanyLogoService? companyLogos = null,
+    DescriptionHealService? descriptions = null,
+    ApplyUrlResolver? applyUrls = null,
+    ProxyPool? proxyPool = null)
 {
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _active = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _rateLimitedUntil = new(StringComparer.OrdinalIgnoreCase);
+    // A paused scan wakes up when the user asks for the retry now; a skipped board is left alone
+    // for the rest of the run instead of being asked again at the end of the pause.
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _retrySignals = new();
+    private readonly ConcurrentDictionary<Guid, HashSet<string>> _skippedBoards = new();
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _polishing = new();
 
     public bool IsActive(Guid workspaceId) => _active.ContainsKey(workspaceId);
+
+    /// <summary>True while the background polish is finishing this workspace's listings.</summary>
+    public bool IsPolishing(Guid workspaceId) => _polishing.ContainsKey(workspaceId);
+
+    /// <summary>Cuts the rate-limit pause short so the board is asked again right away.</summary>
+    public bool RetryNow(Guid workspaceId)
+    {
+        if (!_active.ContainsKey(workspaceId)) return false;
+        if (!_retrySignals.TryGetValue(workspaceId, out var signal)) return false;
+        signal.TrySetResult();
+        return true;
+    }
+
+    /// <summary>Drops one board for the rest of the running scan and wakes the pause it was waiting in.</summary>
+    public bool SkipBoard(Guid workspaceId, string board)
+    {
+        if (!_active.ContainsKey(workspaceId)) return false;
+        var skipped = _skippedBoards.GetOrAdd(workspaceId, _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        lock (skipped) skipped.Add(board);
+        if (_retrySignals.TryGetValue(workspaceId, out var signal)) signal.TrySetResult();
+        return true;
+    }
+
+    private bool IsBoardSkipped(Guid workspaceId, string board)
+    {
+        if (!_skippedBoards.TryGetValue(workspaceId, out var skipped)) return false;
+        lock (skipped) return skipped.Contains(board);
+    }
+
+    /// <summary>Stops the background finish step of a workspace: a scan rebuilds the feed anyway.</summary>
+    private void CancelPolishing(Guid workspaceId)
+    {
+        if (!_polishing.TryRemove(workspaceId, out var cancel)) return;
+        try { cancel.Cancel(); } catch (ObjectDisposedException) { /* already done */ }
+    }
 
     /// <summary>
     /// Stops the scan that is running for a workspace. The scan unwinds at its next checkpoint and
@@ -66,6 +112,7 @@ public sealed class ScanService(
             cancellation.Dispose();
             throw new ConflictException("A scan is already running for this workspace.");
         }
+        CancelPolishing(workspaceId);
         try
         {
             await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -107,6 +154,8 @@ public sealed class ScanService(
                 finally
                 {
                     if (_active.TryRemove(workspaceId, out var owned)) owned.Dispose();
+                    _retrySignals.TryRemove(workspaceId, out _);
+                    _skippedBoards.TryRemove(workspaceId, out _);
                     try
                     {
                         // A run must never be left marked as running once its task has ended.
@@ -115,6 +164,17 @@ public sealed class ScanService(
                     catch (Exception markError)
                     {
                         logger.LogError(markError, "Could not finalise scan {RunId}", runId);
+                    }
+                    try
+                    {
+                        // LinkedIn blocks its listing pages after a burst, so a finished scan can
+                        // leave listings without a company picture or description. Fill them in the
+                        // background instead of waiting for the next scan.
+                        await ResumePolishAsync(workspaceId);
+                    }
+                    catch (Exception polishError)
+                    {
+                        logger.LogDebug(polishError, "Could not start finishing the listings of workspace {WorkspaceId}", workspaceId);
                     }
                 }
             });
@@ -140,6 +200,36 @@ public sealed class ScanService(
             run.FinishedAt = now;
         }
         if (running.Count > 0) await db.SaveChangesAsync(cancellationToken);
+
+        // A scan that stopped mid-run left the listings of an unfinished batch without score,
+        // logo or details. Finish them in the background (the same way a finished batch is
+        // finished) so the desk heals by itself instead of waiting for a new scan.
+        var stranded = await db.Listings
+            .Where(listing =>
+                listing.ScoreJson == null || listing.ScoreJson == "" || listing.ScoreJson == "[]" ||
+                listing.CompanyLogo == null || listing.CompanyLogo == "" ||
+                (listing.DirectUrl == null && listing.ApplyUrlCheckedAt == null))
+            .Select(listing => listing.WorkspaceId)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+        foreach (var workspaceId in stranded)
+            _ = Task.Run(() => PolishWorkspaceAsync(workspaceId), CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Starts the background polish for a workspace when its listings still miss a score, a
+    /// company picture or a readable description. Called after a scan ends so an interrupted page
+    /// read heals without a new scan.
+    /// </summary>
+    private async Task ResumePolishAsync(Guid workspaceId)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
+        var unfinished = await db.Listings.AnyAsync(
+            listing => listing.WorkspaceId == workspaceId &&
+                (listing.ScoreJson == null || listing.ScoreJson == "" || listing.ScoreJson == "[]" ||
+                 listing.CompanyLogo == null || listing.CompanyLogo == "" ||
+                 (listing.DirectUrl == null && listing.ApplyUrlCheckedAt == null)));
+        if (unfinished) _ = Task.Run(() => PolishWorkspaceAsync(workspaceId), CancellationToken.None);
     }
 
     /// <summary>Runs one scan for an existing run row. StartScanAsync calls this in the background.</summary>
@@ -176,93 +266,184 @@ public sealed class ScanService(
         if (provenTerms.Count > 0 || avoidedTerms.Count > 0)
             logger.LogInformation("Search term stats for workspace {WorkspaceId}: proven [{Proven}], skipped [{Skipped}]",
                 workspaceId, string.Join(" | ", provenTerms), string.Join(" | ", avoidedTerms));
-        // The user's keywords drive the search: the terms below are the keywords, the proven
-        // terms, the AI suggestions and the planner's own expansions (combined, local-language and CV-skill queries).
-        var plan = SearchQueryPlanner.Build(workspace.Goal, options.Terms, profile.Roles, location, profile.Country, workspace.CvText);
-        var keywords = plan.Keywords;
+        // The scan searches exactly the filled fields: the terms are the user's "Search keywords"
+        // one by one — no AI suggestions, no combined/local-language/CV expansions, no proven-term
+        // additions. The description is the ranking intent (ScoreContext keywords) and the
+        // filters, not a second source of search terms; it only becomes the terms when the
+        // keyword box itself is empty, and roles/goal are the last fallback.
+        var description = options.Description;
+        // Only the pasted text resume is analysis input; the uploaded CV extraction never leaves the server.
+        var resumeText = WorkspaceResume.ForAi(workspace);
         var skillContext = SearchSkills.Resolve(options.Boards);
         logger.LogInformation("Search skills for workspace {WorkspaceId}: {Skills}", workspaceId, string.Join(", ", SearchSkills.ResolveNames(options.Boards)));
-        var avoidedList = avoidedTerms.OrderBy(term => term, StringComparer.OrdinalIgnoreCase).ToList();
-        var aiTerms = await SuggestSearchTermsAsync(assistant, workspace, profile, keywords, options, location, skillContext, provenTerms, avoidedList, cancellationToken);
-        var aiUsable = aiTerms.Where(term => !avoidedTerms.Contains(term)).ToList();
-        var expansionsUsable = plan.Expansions.Where(term => !avoidedTerms.Contains(term)).ToList();
-        var terms = SearchQueryPlanner.Compose(plan.Primary, provenTerms.Concat(aiUsable).ToList(), expansionsUsable, SourceOptions.MaxTerms).ToList();
-        if (aiUsable.Count > 0)
-            logger.LogInformation("AI planned {Count} extra search term(s) for workspace {WorkspaceId}: {Terms}", aiUsable.Count, workspaceId, string.Join(" | ", aiUsable));
+        var keywords = SearchQueryPlanner.IntentKeywords(workspace.Goal, options.Terms, profile.Roles, description);
+        var searchTerms = SearchQueryPlanner.SplitKeywords(options.Terms.Take(SourceOptions.MaxTerms));
+        if (searchTerms.Count == 0)
+        {
+            searchTerms = SearchQueryPlanner.KeywordsFromDescription(description);
+            if (searchTerms.Count == 0)
+                searchTerms = SearchQueryPlanner.ResolveKeywords(workspace.Goal, [], profile.Roles);
+        }
+        var terms = searchTerms.Take(SourceOptions.MaxTerms).ToList();
         run.TermsJson = WorkspaceJson.Write(terms);
         if (terms.Count > 0)
             logger.LogInformation("Search plan for workspace {WorkspaceId}: {Terms}", workspaceId, string.Join(" | ", terms));
         var sites = options.Boards;
         var started = time.GetUtcNow();
+        // New listings of the batch that is being completed: they reach the database only once
+        // the batch is read and scored, so the desk never shows a half-finished card. A stopped
+        // or failed scan hands them over in the end instead of losing what it found.
+        var unsavedBatch = new List<Listing>();
 
         try
         {
             if (terms.Count == 0)
-                throw new ScanSetupException("Add search terms or target roles before scanning.");
+                throw new ScanSetupException("Describe the job you want or add search terms before scanning.");
 
-            var existing = await db.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync(cancellationToken);
-            var byKey = existing.ToDictionary(l => ListingMapping.Key(l.Source, l.ExternalId), StringComparer.OrdinalIgnoreCase);
+            // A scan replaces the workspace feed: every listing from earlier runs is dropped so
+            // the desk shows only what this run's keywords found. The dependents of those listings
+            // go with them, otherwise attempts and contacts would point at jobs that no longer exist.
+            await UpdateStageAsync(db, run, "Clearing old listings", cancellationToken);
+            var cleared = await ClearListingsAsync(db, workspaceId, cancellationToken);
+            if (cleared > 0)
+                logger.LogInformation("Scan {RunId} cleared {Count} old listing(s) for workspace {WorkspaceId}", runId, cleared, workspaceId);
+
+            var existing = new List<Listing>();
+            var byKey = new Dictionary<string, Listing>(StringComparer.OrdinalIgnoreCase);
             var newListings = new List<NewListing>();
-            var scoreContext = new ScoreContext(ResumeText: workspace.CvText, Keywords: keywords);
+            var scoreContext = new ScoreContext(ResumeText: resumeText, Keywords: keywords);
             var detailKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var termCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var termSearched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var found = 0;
-            // How many LinkedIn job pages one scan may read to fill in logos and descriptions.
-            var linkedInPageReads = Math.Max(0, options.MaxDetailsPerRun);
             var activeSites = sites.ToList();
             var stopSearching = false;
             // A board that fails once (timeout, DNS hiccup) is retried on the next term; only
             // several failures in a row, or a rate limit, drops it for the rest of the run.
             var boardFailures = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             const int MaxBoardFailures = 3;
-            var maxRateLimitRetries = Math.Max(0, jobSpyOptions?.Value.RateLimitRetryCount ?? 0);
-            var retryDelay = TimeSpan.FromSeconds(Math.Max(0, jobSpyOptions?.Value.RateLimitRetryDelaySeconds ?? 0));
-            var searchBudget = TimeSpan.FromMinutes(Math.Max(0, jobSpyOptions?.Value.SearchBudgetMinutes ?? 0));
+            var maxRateLimitRetries = Math.Max(0, crawlerOptions?.Value.RateLimitRetryCount ?? 0);
+            var retryDelay = TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.RateLimitRetryDelaySeconds ?? 0));
+            var searchBudget = TimeSpan.FromMinutes(Math.Max(0, crawlerOptions?.Value.SearchBudgetMinutes ?? 0));
             var budgetReported = false;
+            // Every batch is completed right after it arrives (logos, full descriptions, match
+            // score) instead of after the whole search, so the desk fills with finished cards while
+            // the scan runs and a stopped or interrupted scan leaves no raw preview behind. The
+            // lookup allowances of one scan are shared by all its batch steps.
+            var enrichment = CreateEnrichment();
+            var scoreRun = new ScoreRun(
+                db,
+                workspace,
+                profile,
+                scoreContext,
+                today,
+                (settings is null ? null : await settings.GetAsync(cancellationToken))?.AutoCoverLetter ?? true,
+                ScoreKeywords(terms, description));
+            var settleStarted = time.GetUtcNow();
 
             // Skip boards that recently rate limited us instead of immediately hitting them again.
+            // The cooldown is also saved in the database, so a scan started right after an app
+            // restart still knows the board is resting instead of walking into another 429.
             var nowForCooldown = time.GetUtcNow();
+            foreach (var (savedBoard, savedUntil) in await ReadBoardCooldownsAsync(db, cancellationToken))
+            {
+                if (savedUntil <= nowForCooldown) continue;
+                if (!_rateLimitedUntil.TryGetValue(savedBoard, out var known) || savedUntil > known)
+                    _rateLimitedUntil[savedBoard] = savedUntil;
+            }
             foreach (var site in activeSites.ToList())
             {
                 if (_rateLimitedUntil.TryGetValue(site, out var until) && until > nowForCooldown)
                 {
                     activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
+                    var wait = until - nowForCooldown;
+                    var waitText = wait.TotalSeconds >= 60
+                        ? $"{Math.Ceiling(wait.TotalMinutes):0} min"
+                        : $"{Math.Ceiling(wait.TotalSeconds):0} s";
                     AddIssue(issues, new ScanIssue(
                         "warning",
                         site,
                         "",
-                        "Skipped because the board asked us to slow down earlier."));
+                        $"Skipped because the board asked us to slow down earlier (back in {waitText})."));
                 }
             }
 
-            // JobSpy's MCP search returns at most 25 previews per board per call, so a term's
-            // requested results are read page by page with the offset argument. Pages are read
-            // breadth first: every term gets its first page before any term asks for a second,
-            // so a scan collects varied new postings quickly instead of spending the whole time
-            // (and the rate-limit budget) on the first term.
-            var termSitesByTerm = terms.ToDictionary(term => term, _ => activeSites.ToList(), StringComparer.OrdinalIgnoreCase);
-            var termOffsets = terms.ToDictionary(term => term, _ => 0, StringComparer.OrdinalIgnoreCase);
+            // Boards differ: Indeed has no rate limit and returns a large batch quickly, while
+            // LinkedIn's scraper reads 10 jobs a page with a 3-7 s pause and the guest endpoint
+            // answers HTTP 429 after a burst of pages. Each board is therefore asked on its own
+            // call: LinkedIn takes a capped batch per term, Indeed asks for the whole
+            // ResultsPerTerm batch. One call per board and term also gives every batch one clear
+            // result to report. Batches are read breadth first: every term gets its first batch
+            // per board before any term asks for another.
+            // Configured proxies are checked once here: only the ones that answer the LinkedIn
+            // guest search are used, and only a working list lifts the LinkedIn batch cap.
+            var configuredProxies = crawlerOptions?.Value.Proxies ?? [];
+            if (configuredProxies.Count > 0)
+                await UpdateStageAsync(db, run, $"Checking {configuredProxies.Count} proxies", cancellationToken);
+            var healthyProxies = proxyPool is null || configuredProxies.Count == 0
+                ? configuredProxies
+                : await proxyPool.EnsureHealthyAsync(configuredProxies, cancellationToken);
+            var hasProxies = healthyProxies.Count > 0;
+            // Jobs one board call asks for. Every batch is written to the feed as soon as it
+            // arrives (the desk polls while a scan runs), so a large term shows up in batch-sized
+            // steps instead of one long wait, and a board failure only cuts off the tail of one
+            // batch. The target a term is paged up to stays Results per term.
+            var boardBatch = Math.Clamp(
+                crawlerOptions?.Value.LinkedInResultsPerRequest ?? CrawlerOptions.DefaultBatchSize,
+                CrawlerOptions.MinBatchSize,
+                CrawlerOptions.MaxResultsPerRequest);
+            // Batches of one term wait for each other in turn unless the board can take several at
+            // once. Indeed has no rate limit, while LinkedIn and XING answer HTTP 429 per IP
+            // address, so those boards only run batches side by side when the proxies give each
+            // batch its own exit address.
+            var batchParallelism = Math.Clamp(
+                crawlerOptions?.Value.BatchParallelism ?? CrawlerOptions.DefaultBatchParallelism,
+                1,
+                CrawlerOptions.MaxBatchParallelism);
+            if (configuredProxies.Count > 0)
+            {
+                var skipped = configuredProxies.Count - healthyProxies.Count;
+                AddIssue(issues, healthyProxies.Count == 0
+                    ? new ScanIssue(
+                        "warning",
+                        null,
+                        null,
+                        $"None of the {configuredProxies.Count} proxies answered, so this scan runs without them in {boardBatch}-job batches.")
+                    : skipped > 0
+                        ? new ScanIssue(
+                            "info",
+                            null,
+                            null,
+                            $"{skipped} of {configuredProxies.Count} proxies did not answer and were skipped; {healthyProxies.Count} are in use.")
+                        : new ScanIssue(
+                            "info",
+                            null,
+                            null,
+                            $"Proxies in use: {healthyProxies.Count}."));
+                run.IssuesJson = WorkspaceJson.Write(issues);
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            var target = options.ResultsPerTerm;
+            var boardOffsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            // Running totals of the batches a board delivered for a term, so the report keeps one
+            // success row per board and term while the scan pages through it in small batches.
+            var boardBatchJobs = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var boardBatches = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var termSkippedBoards = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             var termFound = terms.ToDictionary(term => term, _ => 0, StringComparer.OrdinalIgnoreCase);
             var termLowYield = terms.ToDictionary(term => term, _ => 0, StringComparer.OrdinalIgnoreCase);
             var termsDone = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rateLimitStreak = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             const int LowYieldPagesBeforeStop = 2;
+            const int MaxRateLimitStreak = 3;
+            string OffsetKey(string term, string site) => $"{term}\u001f{site}";
             while (!stopSearching && termsDone.Count < terms.Count)
             {
                 foreach (var term in terms)
                 {
                     if (stopSearching) break;
                     if (termsDone.Contains(term)) continue;
-                    var termSites = termSitesByTerm[term];
-                    var offset = termOffsets[term];
-                    // Boards the run already dropped (rate limit or repeated failures) are not asked again.
-                    termSites.RemoveAll(site => !activeSites.Contains(site, StringComparer.OrdinalIgnoreCase));
-                    if (termSites.Count == 0 || offset >= options.ResultsPerTerm)
-                    {
-                        termsDone.Add(term);
-                        continue;
-                    }
                     var index = terms.IndexOf(term);
                     cancellationToken.ThrowIfCancellationRequested();
                     // Searching is the slow part of a scan; once the budget is used up the
@@ -282,344 +463,459 @@ public sealed class ScanService(
                         stopSearching = true;
                         break;
                     }
-                    var pageSize = Math.Min(JobSpySearchProvider.MaxPageSize, options.ResultsPerTerm - offset);
-                    var stage = offset == 0
-                        ? $"Searching {term} ({index + 1} of {terms.Count})"
-                        : $"Searching {term} ({index + 1} of {terms.Count}) — {found} found";
-                    await UpdateStageAsync(db, run, stage, cancellationToken);
-
-                    var at = time.GetUtcNow();
-                    var newOnPage = 0;
-                    var pageDetails = new List<(string Key, Listing Listing, string SearchId)>();
-                    var attempts = new List<(JobSpySearchResponse Response, List<string> Sites)>();
-                    var boardErrors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    var pageCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                    var retriesUsed = 0;
-                    var firstAttempt = true;
-                    List<string>? retrySites = null;
-
-                    while (true)
+                    if (!termSkippedBoards.TryGetValue(term, out var skippedBoards))
+                        termSkippedBoards[term] = skippedBoards = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var jobsThisTerm = 0;
+                    var newThisTerm = 0;
+                    foreach (var site in activeSites.ToList())
                     {
-                        var requestedSites = firstAttempt ? termSites.ToList() : retrySites!;
-                        firstAttempt = false;
-                        var searchRequest = new JobSpySearchRequest
+                        if (stopSearching) break;
+                        if (!activeSites.Contains(site, StringComparer.OrdinalIgnoreCase)) continue;
+                        if (skippedBoards.Contains(site)) continue;
+                        if (IsBoardSkipped(workspaceId, site))
                         {
-                            SearchTerm = term,
-                            Location = location,
-                            Sites = requestedSites,
-                            ResultsWanted = pageSize,
-                            Offset = offset,
-                            HoursOld = options.HoursOld,
-                            RemoteOnly = options.RemoteOnly,
-                            EasyApplyOnly = options.EasyApplyOnly,
-                            JobType = string.IsNullOrEmpty(options.JobType) ? null : options.JobType,
-                            IndeedCountry = options.IndeedCountry,
-                            // JobSpy's fetch_description reads one page per job for LinkedIn, which
-                            // triggers HTTP 429 quickly. Full records are read from the cached search
-                            // through get_job_details below instead; Indeed supplies descriptions free.
-                            FetchDescriptions = false,
-                        };
-
-                        JobSpySearchResponse page;
-                        try
-                        {
-                            page = await provider.SearchAsync(searchRequest, cancellationToken);
-                            run.RequestsCount++;
-                            termSearched.Add(term);
-                        }
-                        catch (JobSpyToolException error)
-                        {
-                            // The MCP tool throws when every requested board failed, listing each
-                            // board's reason as "linkedin: reason; indeed: reason". Handle each board
-                            // separately so one blocked board does not stop the others.
-                            var failures = ParseToolErrors(error.Message, requestedSites);
-                            var throttled = failures.Where(failure => IsRateLimitMessage(failure.Message))
-                                .Select(failure => failure.Board)
-                                .ToList();
-                            if (failures.Count > 0 && throttled.Count == failures.Count &&
-                                retriesUsed < maxRateLimitRetries)
-                            {
-                                // LinkedIn's 429 is a short pause, not a ban: wait and ask again
-                                // instead of losing the board for the rest of the scan.
-                                retriesUsed++;
-                                await PauseForRateLimitAsync(db, run, term, throttled, retriesUsed, retryDelay, cancellationToken);
-                                retrySites = throttled;
-                                continue;
-                            }
-                            foreach (var (board, message) in failures)
-                                boardErrors[board] = message;
-                            break;
-                        }
-                        catch (JobSpyMcpException error)
-                        {
-                            AddIssue(issues, new ScanIssue("error", string.Join(",", requestedSites), term, error.Message));
-                            stopSearching = true;
-                            break;
-                        }
-
-                        attempts.Add((page, requestedSites));
-                        foreach (var (board, count) in page.Counts)
-                            pageCounts[board] = Math.Max(pageCounts.GetValueOrDefault(board), count);
-
-                        var throttledBoards = page.Errors
-                            .Where(pair => IsRateLimitMessage(pair.Value) &&
-                                requestedSites.Contains(pair.Key, StringComparer.OrdinalIgnoreCase))
-                            .Select(pair => pair.Key)
-                            .ToList();
-                        // Remember errors that will not be retried; a later attempt that answers
-                        // for the board clears its error below.
-                        foreach (var (board, message) in page.Errors)
-                            if (!throttledBoards.Contains(board, StringComparer.OrdinalIgnoreCase))
-                                boardErrors[board] = message;
-                        if (throttledBoards.Count > 0 && retriesUsed < maxRateLimitRetries)
-                        {
-                            retriesUsed++;
-                            await PauseForRateLimitAsync(db, run, term, throttledBoards, retriesUsed, retryDelay, cancellationToken);
-                            retrySites = throttledBoards;
+                            // The desk dropped this board while it was rate limited: leave it alone
+                            // for the rest of the scan so no term asks it again.
+                            activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
+                            skippedBoards.Add(site);
+                            AddIssue(issues, new ScanIssue(
+                                "error",
+                                site,
+                                term,
+                                "Skipped for the rest of this scan because the board is rate limiting."));
                             continue;
                         }
-                        foreach (var board in throttledBoards)
-                            boardErrors[board] = page.Errors[board];
-                        break;
-                    }
+                        var offset = boardOffsets.GetValueOrDefault(OffsetKey(term, site));
+                        if (offset >= target) continue;
 
-                    foreach (var (board, message) in boardErrors)
-                        RecordBoardFailure(issues, board, term, message, termSites, activeSites, boardFailures, MaxBoardFailures);
-                    // A board that answered without an error is healthy again.
-                    foreach (var (attemptPage, askedSites) in attempts)
-                    {
-                        foreach (var site in askedSites)
-                            if (!attemptPage.Errors.ContainsKey(site))
+                        // A board that answered HTTP 429 rests for the cooldown and is then asked
+                        // again from the same offset: the scan keeps collecting what the board will
+                        // give instead of ending its run with a handful of jobs.
+                        if (_rateLimitedUntil.TryGetValue(site, out var cooldownUntil) && cooldownUntil > time.GetUtcNow())
+                        {
+                            await WaitForBoardCooldownAsync(db, run, term, site, cooldownUntil, issues, cancellationToken);
+                            if (IsBoardSkipped(workspaceId, site))
                             {
-                                boardFailures[site] = 0;
-                                boardErrors.Remove(site);
-                            }
-                        foreach (var (board, messages) in attemptPage.Warnings)
-                            foreach (var message in messages)
-                                AddIssue(issues, new ScanIssue("warning", board, term, message));
-                    }
-
-                    var pageJobs = attempts.SelectMany(attempt =>
-                        attempt.Response.Jobs.Select(job => (attempt.Response.SearchId, Job: job)));
-                    foreach (var (searchId, job) in pageJobs)
-                    {
-                        var source = string.IsNullOrWhiteSpace(job.Site) ? sites[0] : job.Site.ToLowerInvariant();
-                        var externalId = ListingMapping.ExternalId(job, source);
-                        var key = ListingMapping.Key(source, externalId);
-                        if (!seen.Add(key)) continue;
-                        newOnPage++;
-                        found++;
-                        Listing listing;
-                        if (byKey.TryGetValue(key, out var known))
-                        {
-                            listing = known;
-                            ListingMapping.Apply(listing, job);
-                            listing.LastSeenAt = at;
-                        }
-                        else
-                        {
-                            listing = new Listing
-                            {
-                                Id = Guid.NewGuid(),
-                                WorkspaceId = workspaceId,
-                                Source = source,
-                                ExternalId = externalId,
-                                Status = "new",
-                                FirstSeenAt = at,
-                                LastSeenAt = at,
-                                FirstRunId = runId,
-                            };
-                            ListingMapping.Apply(listing, job);
-                            byKey[key] = listing;
-                            existing.Add(listing);
-                            db.Listings.Add(listing);
-                            newListings.Add(new NewListing(listing, term, searchId));
-                        }
-                        // Details come from this page's search id: JobSpy keeps only the last 20 searches.
-                        // JobSpy answers get_job_details from its cached search records, so reading the
-                        // full record costs no board request. Indeed, Glassdoor and the other boards
-                        // put the company logo, rating and description only in that full record, so
-                        // every listing that still lacks them is read. LinkedIn records carry no logo
-                        // there; their job pages are read separately in EnrichLinkedInAsync.
-                        if (options.FetchDescriptions &&
-                            (string.IsNullOrWhiteSpace(listing.Description) || string.IsNullOrWhiteSpace(listing.CompanyLogo)) &&
-                            !string.IsNullOrEmpty(searchId) && !detailKeys.Contains(key))
-                        {
-                            pageDetails.Add((key, listing, searchId));
-                        }
-                    }
-                    if (pageDetails.Count > 0)
-                    {
-                        while (pageDetails.Count > 0)
-                        {
-                            var searchId = pageDetails[0].SearchId;
-                            var batch = pageDetails
-                                .Where(item => string.Equals(item.SearchId, searchId, StringComparison.Ordinal))
-                                .Take(JobSpySearchProvider.MaxDetailBatchSize)
-                                .ToList();
-                            if (batch.Count == 0)
-                            {
-                                pageDetails.RemoveAt(0);
+                                activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
+                                skippedBoards.Add(site);
+                                AddIssue(issues, new ScanIssue(
+                                    "error",
+                                    site,
+                                    term,
+                                    "Skipped for the rest of this scan because the board is rate limiting."));
                                 continue;
                             }
-                            pageDetails.RemoveAll(item => batch.Contains(item));
-                            foreach (var item in batch) detailKeys.Add(item.Key);
-                            await UpdateStageAsync(
-                                db,
-                                run,
-                                $"Reading {batch.Count} listing{(batch.Count == 1 ? "" : "s")} in full",
-                                cancellationToken);
+                            if (searchBudget > TimeSpan.Zero && time.GetUtcNow() - started >= searchBudget)
+                            {
+                                if (!budgetReported)
+                                {
+                                    budgetReported = true;
+                                    AddIssue(issues, new ScanIssue(
+                                        "info",
+                                        null,
+                                        null,
+                                        $"Search stopped after {searchBudget.TotalMinutes:0.#} minute budget; {found} listings kept."));
+                                }
+                                stopSearching = true;
+                                break;
+                            }
+                        }
+
+                        // One call asks for one batch, sized by the board's own strategy: every
+                        // board takes the small batch the desk can show right away (each batch is
+                        // saved and polled into the feed), so a 40-job term arrives as two 20-job
+                        // batches on LinkedIn, Indeed and Glassdoor alike.
+                        var strategy = BoardStrategy.For(site);
+                        var pageSize = Math.Min(
+                            strategy.SmallBatches ? boardBatch : CrawlerOptions.MaxResultsPerRequest,
+                            target - offset);
+                        // A term up to Results per term is split into batches: asking for several of
+                        // them at once is what keeps a 1000-result term from waiting on each batch in
+                        // turn. A rate-limited board spreads its batches over the proxies (never more
+                        // batches at once than proxy addresses) and stays sequential without them.
+                        var parallelLimit = strategy.WaitsOutRateLimits
+                            ? Math.Min(batchParallelism, Math.Max(1, healthyProxies.Count))
+                            : batchParallelism;
+                        var parallel = Math.Clamp(
+                            Math.Min(parallelLimit, (Math.Max(0, target - offset) + pageSize - 1) / Math.Max(1, pageSize)),
+                            1,
+                            CrawlerOptions.MaxBatchParallelism);
+                        int SubSize(int index) =>
+                            Math.Min(pageSize, Math.Max(0, target - (offset + index * pageSize)));
+                        var asked = Enumerable.Range(0, parallel).Sum(SubSize);
+                        var stage = offset == 0
+                            ? $"Searching {term} on {site} ({index + 1} of {terms.Count})"
+                            : $"Searching {term} on {site} ({index + 1} of {terms.Count}) — {found} found";
+                        await UpdateStageAsync(db, run, stage, cancellationToken);
+
+                        var at = time.GetUtcNow();
+                        var newOnPage = 0;
+                        var pageDetails = new List<(string Key, Listing Listing, string SearchId)>();
+                        var batchNew = new List<Listing>();
+                        var attempts = new List<CrawlerSearchResponse>();
+                        var boardMessage = "";
+                        var boardExhausted = false;
+                        var retriesUsed = 0;
+                        var boardSkipped = false;
+
+                        while (true)
+                        {
+                            var searchRequest = new CrawlerSearchRequest
+                            {
+                                SearchTerm = term,
+                                Location = location,
+                                Sites = [site],
+                                ResultsWanted = pageSize,
+                                Offset = offset,
+                                HoursOld = options.HoursOld,
+                                RemoteOnly = options.RemoteOnly,
+                                EasyApplyOnly = options.EasyApplyOnly,
+                                JobType = string.IsNullOrEmpty(options.JobType) ? null : options.JobType,
+                                IndeedCountry = options.IndeedCountry,
+                                // Fetching descriptions reads one page per job for LinkedIn, which
+                                // triggers HTTP 429 quickly. Full records come from the batch itself (the direct
+                                // scrapers return complete records), and Indeed supplies descriptions free.
+                                FetchDescriptions = false,
+                            };
+
                             try
                             {
-                                var ids = batch.Select(item => item.Listing.ExternalId).Distinct().ToList();
-                                var details = await provider.GetDetailsAsync(searchId, ids, cancellationToken);
-                                run.RequestsCount += (ids.Count + JobSpySearchProvider.MaxDetailBatchSize - 1) / JobSpySearchProvider.MaxDetailBatchSize;
-                                var byId = details.Jobs.ToDictionary(job => job.Id, StringComparer.OrdinalIgnoreCase);
-                                foreach (var item in batch)
-                                    if (byId.TryGetValue(item.Listing.ExternalId, out var detail))
-                                        ListingMapping.Apply(item.Listing, detail);
-                            }
-                            catch (JobSpyException error)
-                            {
-                                AddIssue(issues, new ScanIssue(
-                                    "warning",
-                                    string.Join(",", termSites),
-                                    term,
-                                    "Full listing text could not be read: " + error.Message));
-                                if (IsRateLimitMessage(error.Message))
+                                var pages = await SearchBatchAsync(provider, searchRequest, parallel, offset, pageSize, SubSize, cancellationToken);
+                                run.RequestsCount += pages.Count;
+                                termSearched.Add(term);
+                                attempts.AddRange(pages);
+                                // A board hands back the jobs it delivered before it blocked the
+                                // request and reports the board failure next to them. Any batch of
+                                // the group that reported a problem reports it for the whole group.
+                                boardMessage = pages
+                                    .Select(batch => batch.Errors.TryGetValue(site, out var reported) ? reported : "")
+                                    .FirstOrDefault(message => !string.IsNullOrEmpty(message)) ?? "";
+                                // A batch that came back short means the board has no more results for
+                                // the term; the batches asked at the same time then end it too.
+                                boardExhausted = pages
+                                    .Select((batch, batchIndex) => (batch, batchIndex))
+                                    .Any(item => BoardJobCount(item.batch, site) < SubSize(item.batchIndex));
+                                if (!string.IsNullOrEmpty(boardMessage) && strategy.WaitsOutRateLimits &&
+                                    IsThrottleMessage(boardMessage) && retriesUsed < maxRateLimitRetries)
                                 {
-                                    foreach (var site in termSites.ToList())
+                                    // LinkedIn's 429 clears within about a minute: wait and ask again
+                                    // instead of losing the board for the rest of the scan. A plain
+                                    // failure (region block, dead proxy) is reported right away, and
+                                    // a board without a rate limit (Indeed) never sleeps at all.
+                                    retriesUsed++;
+                                    if (await PauseForRateLimitAsync(db, run, term, site, retriesUsed, maxRateLimitRetries, retryDelay, issues, KeptJobs(attempts, site), cancellationToken))
+                                    {
+                                        boardSkipped = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                break;
+                            }
+                            catch (CrawlerException error)
+                            {
+                                // A crawler call that throws names the board and its reason
+                                // ("linkedin: response status code 429"). One board is asked per
+                                // call, so the reason belongs to it.
+                                var failures = ParseBoardErrors(error.Message, [site]);
+                                boardMessage = failures.Count > 0 ? failures[0].Message : error.Message;
+                                if (strategy.WaitsOutRateLimits && IsRateLimitMessage(boardMessage) &&
+                                    retriesUsed < maxRateLimitRetries)
+                                {
+                                    retriesUsed++;
+                                    if (await PauseForRateLimitAsync(db, run, term, site, retriesUsed, maxRateLimitRetries, retryDelay, issues, KeptJobs(attempts, site), cancellationToken))
+                                    {
+                                        boardSkipped = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+
+                        var pageJobs = attempts
+                            .SelectMany(attempt => attempt.Jobs.Select(job => (attempt.SearchId, Job: job, Complete: attempt.Complete)))
+                            .ToList();
+                        // A retried throttle makes two attempts over the same offset, so the same
+                        // job can come back twice and must count once for the batch size.
+                        var returned = pageJobs
+                            .Where(item => string.Equals(string.IsNullOrWhiteSpace(item.Job.Site) ? site : item.Job.Site, site, StringComparison.OrdinalIgnoreCase))
+                            .Select(item => string.IsNullOrWhiteSpace(item.Job.Id)
+                                ? $"{item.Job.Title}|{item.Job.Company}|{item.Job.JobUrl}"
+                                : item.Job.Id)
+                            .Distinct(StringComparer.Ordinal)
+                            .Count();
+                        var completeBatch = attempts.Any(attempt => attempt.Complete);
+                        foreach (var attempt in attempts)
+                        {
+                            foreach (var (board, messages) in attempt.Warnings)
+                                foreach (var message in messages)
+                                    AddIssue(issues, new ScanIssue("warning", board, term, message));
+                        }
+                        foreach (var (searchId, job, complete) in pageJobs)
+                        {
+                            var source = string.IsNullOrWhiteSpace(job.Site) ? site : job.Site.ToLowerInvariant();
+                            var externalId = ListingMapping.ExternalId(job, source);
+                            var key = ListingMapping.Key(source, externalId);
+                            if (!seen.Add(key)) continue;
+                            newOnPage++;
+                            found++;
+                            Listing listing;
+                            if (byKey.TryGetValue(key, out var known))
+                            {
+                                listing = known;
+                                ListingMapping.Apply(listing, job);
+                                listing.LastSeenAt = at;
+                            }
+                            else
+                            {
+                                listing = new Listing
+                                {
+                                    Id = Guid.NewGuid(),
+                                    WorkspaceId = workspaceId,
+                                    Source = source,
+                                    ExternalId = externalId,
+                                    Status = "new",
+                                    FirstSeenAt = at,
+                                    LastSeenAt = at,
+                                    FirstRunId = runId,
+                                };
+                                ListingMapping.Apply(listing, job);
+                                byKey[key] = listing;
+                                existing.Add(listing);
+                                // Held out of the context until the batch is finished (pages read,
+                                // scored): the desk must not show a raw card that is still being
+                                // completed. The batch is added right after scoring.
+                                newListings.Add(new NewListing(listing, term, searchId));
+                                batchNew.Add(listing);
+                                unsavedBatch.Add(listing);
+                                scoreRun.NewSet.Add(listing);
+                                scoreRun.TermByListing[listing] = term;
+                            }
+                            // Complete records (read back from the saved search file) already carry
+                            // the description and the company logo, so only previews are read in
+                            // full. Details are read from this page's search id against the provider's
+                            // recent search cache, so reading the full record costs no board request.
+                            // Indeed, Glassdoor and the other boards put the company logo, rating
+                            // and description only in that full record, so every listing that still
+                            // lacks them is read. LinkedIn records carry no logo there; their job
+                            // pages are read separately in EnrichLinkedInAsync.
+                            if (!complete &&
+                                (string.IsNullOrWhiteSpace(listing.Description) || string.IsNullOrWhiteSpace(listing.CompanyLogo)) &&
+                                !string.IsNullOrEmpty(searchId) && !detailKeys.Contains(key))
+                            {
+                                pageDetails.Add((key, listing, searchId));
+                            }
+                        }
+                        if (pageDetails.Count > 0)
+                        {
+                            while (pageDetails.Count > 0)
+                            {
+                                var detailSearchId = pageDetails[0].SearchId;
+                                var batch = pageDetails
+                                    .Where(item => string.Equals(item.SearchId, detailSearchId, StringComparison.Ordinal))
+                                    .Take(CrawlerOptions.MaxDetailBatchSize)
+                                    .ToList();
+                                if (batch.Count == 0)
+                                {
+                                    pageDetails.RemoveAt(0);
+                                    continue;
+                                }
+                                pageDetails.RemoveAll(item => batch.Contains(item));
+                                foreach (var item in batch) detailKeys.Add(item.Key);
+                                await UpdateStageAsync(
+                                    db,
+                                    run,
+                                    $"Reading {batch.Count} listing{(batch.Count == 1 ? "" : "s")} in full",
+                                    cancellationToken);
+                                try
+                                {
+                                    var ids = batch.Select(item => item.Listing.ExternalId).Distinct().ToList();
+                                    var details = await provider.GetDetailsAsync(detailSearchId, ids, cancellationToken);
+                                    run.RequestsCount += (ids.Count + CrawlerOptions.MaxDetailBatchSize - 1) / CrawlerOptions.MaxDetailBatchSize;
+                                    var byId = details.Jobs.ToDictionary(job => job.Id, StringComparer.OrdinalIgnoreCase);
+                                    foreach (var item in batch)
+                                        if (byId.TryGetValue(item.Listing.ExternalId, out var detail))
+                                            ListingMapping.Apply(item.Listing, detail);
+                                }
+                                catch (CrawlerException error)
+                                {
+                                    AddIssue(issues, new ScanIssue(
+                                        "warning",
+                                        site,
+                                        term,
+                                        "Full listing text could not be read: " + error.Message));
+                                    if (IsRateLimitMessage(error.Message))
                                     {
                                         MarkRateLimited(site);
                                         activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
+                                        pageDetails.Clear();
+                                        break;
                                     }
-                                    termSites.Clear();
-                                    pageDetails.Clear();
-                                    break;
                                 }
-                                if (error is JobSpyMcpException) stopSearching = true;
                             }
                         }
-                    }
-                    run.FoundCount = found;
-                    run.NewCount = newListings.Count;
-                    await db.SaveChangesAsync(cancellationToken);
+                        // The direct scrapers put the card's own text preview on the listing, so a card
+                        // whose title and preview name neither the search keywords nor the description
+                        // is dropped before its posting page is read: the page read is the slow part.
+                        DropNonMatchingPreviews(batchNew, scoreRun, existing, newListings, byKey);
+                        // The batch is complete now: read its LinkedIn pages, fill in company logos
+                        // and structured descriptions and score it, then hand the finished listings
+                        // to the database so the desk shows every batch once, already complete.
+                        if (batchNew.Count > 0)
+                        {
+                            await UpdateStageAsync(
+                                db,
+                                run,
+                                $"Completing {batchNew.Count} new listing{(batchNew.Count == 1 ? "" : "s")}",
+                                cancellationToken);
+                            await EnrichBatchAsync(db, run, batchNew, existing, options, issues, enrichment, cancellationToken);
+                            await ScoreBatchAsync(db, run, scoreRun, batchNew, existing, newListings, byKey, cancellationToken);
+                            foreach (var listing in batchNew)
+                            {
+                                if (existing.Contains(listing)) db.Listings.Add(listing);
+                            }
+                        }
+                        unsavedBatch.Clear();
+                        var retryAfterCooldown = false;
+                        if (boardSkipped || !string.IsNullOrEmpty(boardMessage))
+                        {
+                            // The batch stopped early: say what the board answered and keep the jobs it
+                            // delivered before it stopped, so the desk explains why the count is low.
+                            var kept = newOnPage > 0
+                                ? $" {newOnPage} job{(newOnPage == 1 ? "" : "s")} from this batch {(newOnPage == 1 ? "was" : "were")} kept."
+                                : "";
+                            var reason = ReadableBoardError(boardMessage) + kept + (boardSkipped ? " Skipped for the rest of this scan." : "");
+                            ClearBoardWaitIssues(issues, site);
+                            var rateLimited = RecordBoardFailure(issues, site, term, reason, skippedBoards, activeSites, boardFailures, MaxBoardFailures);
+                            if (rateLimited)
+                            {
+                                // A board that keeps answering 429 without delivering anything new is
+                                // left alone for the rest of the run instead of pausing again and again.
+                                // With no retries configured the cooldown is only written down for the
+                                // next scan: this run leaves the board alone instead of waiting it out.
+                                var streak = newOnPage == 0 ? rateLimitStreak.GetValueOrDefault(site) + 1 : 0;
+                                rateLimitStreak[site] = streak;
+                                if (streak >= MaxRateLimitStreak || maxRateLimitRetries <= 0)
+                                {
+                                    activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
+                                    skippedBoards.Add(site);
+                                    AddIssue(issues, new ScanIssue(
+                                        "error",
+                                        site,
+                                        term,
+                                        $"{site} kept answering HTTP 429; leaving it alone for the rest of this scan."));
+                                }
+                                else
+                                {
+                                    // The board rests for the cooldown and the same batch is asked again
+                                    // afterwards, so the jobs it has not delivered yet are not lost.
+                                    retryAfterCooldown = true;
+                                    var wait = Math.Max(0, (int)Math.Ceiling((_rateLimitedUntil.TryGetValue(site, out var until) ? until - time.GetUtcNow() : TimeSpan.Zero).TotalSeconds));
+                                    if (wait > 0)
+                                        AddIssue(issues, new ScanIssue(
+                                            "warning",
+                                            site,
+                                            term,
+                                            $"Pausing {site} for {Math.Ceiling(wait / 60.0):0} minute(s), then continuing with {term}.",
+                                            RetryAt: time.GetUtcNow().AddSeconds(wait),
+                                            RetrySeconds: wait));
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // The board answered: its failure streak is over and the batch is reported.
+                            // The slow-down notes of the retries that led here are dropped so only
+                            // the final outcome of the batch stays in the report.
+                            boardFailures[site] = 0;
+                            rateLimitStreak[site] = 0;
+                            ClearBoardWaitIssues(issues, site);
+                            var batchKey = OffsetKey(term, site);
+                            boardBatchJobs[batchKey] = boardBatchJobs.GetValueOrDefault(batchKey) + returned;
+                            boardBatches[batchKey] = boardBatches.GetValueOrDefault(batchKey) + parallel;
+                            AddBatchIssue(
+                                issues,
+                                site,
+                                term,
+                                returned,
+                                asked,
+                                boardBatchJobs[batchKey],
+                                boardBatches[batchKey]);
+                        }
 
-                    offset += pageSize;
-                    termOffsets[term] = offset;
-                    termFound[term] += newOnPage;
-                    if (stopSearching) break;
-                    var termFinished = false;
-                    if (newOnPage == 0) termFinished = true;
-                    if (termSites.Count == 0) termFinished = true;
-                    if (offset >= options.ResultsPerTerm) termFinished = true;
-                    // Keep paging while at least one board filled the page; a short page means the results ran out.
-                    if (!termSites.Any(site => pageCounts.TryGetValue(site, out var count) && count >= pageSize)) termFinished = true;
-                    // Overlapping terms ("C#", "C# .NET", "C# Developer") repeat the same postings
-                    // on deeper pages. After two pages in a row that add less than two fifths new
-                    // listings, stop paging this term so the budget goes to fresh terms.
-                    if (newOnPage * 5 < pageSize * 2) termLowYield[term]++;
-                    else termLowYield[term] = 0;
-                    if (termLowYield[term] >= LowYieldPagesBeforeStop) termFinished = true;
-                    if (termFinished) termsDone.Add(term);
+                        // Where this board continues for the term. A batch that came back short while
+                        // the board reported no problem means the board has no more results: the term
+                        // is done. A batch that stopped early (a board error, a throttle that
+                        // outlasted its retries) continues right after the records it delivered
+                        // instead of jumping to the end of the term, and a rate-limited batch keeps
+                        // its offset because it is asked again after the cooldown (duplicates are
+                        // dropped, so nothing is collected twice).
+                        int nextOffset;
+                        if (retryAfterCooldown)
+                            nextOffset = offset;
+                        else if ((returned < asked || boardExhausted) && string.IsNullOrEmpty(boardMessage))
+                            nextOffset = target;
+                        else if (returned <= 0)
+                            nextOffset = offset;
+                        else if (completeBatch || pageSize <= CrawlerOptions.MaxPageSize)
+                            // A direct scrape delivers every record it read, so what it returned is
+                            // how far it got; previews are capped at 25, so only that much was read.
+                            nextOffset = offset + returned;
+                        else
+                            nextOffset = offset + Math.Min(pageSize, Math.Max(CrawlerOptions.MaxPageSize, returned));
+                        boardOffsets[OffsetKey(term, site)] = nextOffset;
+                        jobsThisTerm += returned;
+                        newThisTerm += newOnPage;
+                        termFound[term] += newOnPage;
+                        run.FoundCount = found;
+                        run.NewCount = newListings.Count;
+                        run.IssuesJson = WorkspaceJson.Write(issues);
+                        await db.SaveChangesAsync(cancellationToken);
+                    }
+
+                    // A board still has pages for this term while its batch filled the page it
+                    // asked for; the term is done once no board is left to ask.
+                    var boardsLeft = activeSites.Any(candidate =>
+                        !skippedBoards.Contains(candidate) &&
+                        boardOffsets.GetValueOrDefault(OffsetKey(term, candidate)) < target);
+                    // Overlapping terms ("C#", "C# .NET", "C# Developer") and drifting board pages
+                    // repeat the same postings. After two passes in a row that add less than two
+                    // fifths new listings, stop paging this term so the budget goes to fresh terms.
+                    // A pass that only stopped for a 429 is not a low-yield pass: the batch is
+                    // asked again after the cooldown.
+                    if (jobsThisTerm > 0 && newThisTerm * 5 < jobsThisTerm * 2 && activeSites.Any(site => !IsRateLimited(site))) termLowYield[term]++;
+                    else if (newThisTerm * 5 >= jobsThisTerm * 2) termLowYield[term] = 0;
+                    var waitingForBoard = activeSites.Any(IsRateLimited);
+                    if (!boardsLeft || (newThisTerm == 0 && !waitingForBoard) || termLowYield[term] >= LowYieldPagesBeforeStop)
+                        termsDone.Add(term);
                     // No board is left to ask (all rate limited or repeatedly failing): end this scan.
                     if (activeSites.Count == 0) stopSearching = true;
                 }
             }
             foreach (var term in terms) termCounts[term] = termFound.GetValueOrDefault(term);
 
-            var newSet = new HashSet<Listing>(newListings.Select(item => item.Listing), ReferenceEqualityComparer.Instance);
             logger.LogInformation(
                 "Scan {RunId} search finished in {Elapsed:0.#} s: {Found} found, {New} new, {Requests} requests",
                 runId, (time.GetUtcNow() - started).TotalSeconds, found, newListings.Count, run.RequestsCount);
 
-            // Company pictures: first share logos already known for a company across all its
-            // listings (any board), then read the public LinkedIn company page for the companies
-            // that still have none, so every job card of that company shows the real picture.
-            if (companyLogos is not null && existing.Count > 0)
-            {
-                await UpdateStageAsync(db, run, "Filling company logos", cancellationToken);
-                await companyLogos.FetchMissingLogosAsync(
-                    db,
-                    existing,
-                    issues,
-                    stage => UpdateStageAsync(db, run, stage, cancellationToken),
-                    cancellationToken);
-                await db.SaveChangesAsync(cancellationToken);
-            }
-
-            // LinkedIn previews carry no company logo and no description: read the public job
-            // pages for the listings that miss them before scoring so the text improves the score.
-            if (linkedInPageReads > 0 && sites.Any(site => string.Equals(site, "linkedin", StringComparison.OrdinalIgnoreCase)))
-            {
-                await EnrichLinkedInAsync(
-                    db, run, existing, newSet, options, issues, linkedInPageReads, cancellationToken);
-                run.NewCount = newListings.Count;
-                run.FoundCount = found;
-                await db.SaveChangesAsync(cancellationToken);
-            }
-
-            await UpdateStageAsync(db, run, "Scoring listings", cancellationToken);
-            var scoringStarted = time.GetUtcNow();
-            var appSettings = settings is null ? null : await settings.GetAsync(cancellationToken);
-            var writeCoverLetters = appSettings?.AutoCoverLetter ?? true;
-            var termByListing = new Dictionary<Listing, string>(ReferenceEqualityComparer.Instance);
-            foreach (var item in newListings) termByListing[item.Listing] = item.Term;
-            var strongNewListings = new List<Listing>();
-            var belowSaveScore = 0;
-            var strongByTerm = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var scoredByTerm = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var scoreSumByTerm = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var toScore = existing.ToList();
-            var scored = 0;
-            foreach (var listing in toScore)
-            {
-                if ((scored++ % 200) == 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (toScore.Count > 200)
-                        await UpdateStageAsync(db, run, $"Scoring listings ({scored} of {toScore.Count})", cancellationToken);
-                }
-                var result = scorer.Score(ListingMapping.ToText(listing), profile, today, scoreContext);
-                if (newSet.Contains(listing) && profile.SaveMinScore is > 0 && result.Total < profile.SaveMinScore.Value)
-                {
-                    // Below the minimum save score: do not keep the new listing.
-                    belowSaveScore++;
-                    db.Listings.Remove(listing);
-                    existing.Remove(listing);
-                    newListings.RemoveAll(item => ReferenceEquals(item.Listing, listing));
-                    continue;
-                }
-                ListingMapping.StoreScore(listing, result);
-                if (writeCoverLetters && string.IsNullOrWhiteSpace(listing.CoverLetter))
-                {
-                    listing.CoverLetter = CoverLetterGenerator.Generate(listing, workspace, profile, workspace.CvText, today);
-                    listing.CoverLetterUpdatedAt = time.GetUtcNow();
-                }
-                if (!newSet.Contains(listing)) continue;
-                var originTermKey = termByListing.TryGetValue(listing, out var originTerm) ? SearchTermStats.Key(originTerm) : "";
-                if (originTermKey.Length > 0)
-                {
-                    scoredByTerm[originTermKey] = scoredByTerm.GetValueOrDefault(originTermKey) + 1;
-                    scoreSumByTerm[originTermKey] = scoreSumByTerm.GetValueOrDefault(originTermKey) + result.Total;
-                }
-                if (!result.Excluded && result.Eligibility != "mismatch" && result.Total >= profile.MinScore)
-                {
-                    strongNewListings.Add(listing);
-                    if (originTermKey.Length > 0)
-                        strongByTerm[originTermKey] = strongByTerm.GetValueOrDefault(originTermKey) + 1;
-                }
-            }
-            if (belowSaveScore > 0)
+            if (scoreRun.BelowSaveScore > 0)
                 AddIssue(issues, new ScanIssue(
                     "info",
                     null,
                     null,
-                    $"{belowSaveScore} listing{(belowSaveScore == 1 ? " was" : "s were")} below the minimum save score and not saved."));
+                    $"{scoreRun.BelowSaveScore} listing{(scoreRun.BelowSaveScore == 1 ? " was" : "s were")} below the minimum save score and not saved."));
+            if (scoreRun.NotMatching > 0)
+                AddIssue(issues, new ScanIssue(
+                    "info",
+                    null,
+                    null,
+                    $"{scoreRun.NotMatching} listing{(scoreRun.NotMatching == 1 ? " was" : "s were")} dropped because neither the title nor the posting text mentions the search keywords or the description."));
             await db.SaveChangesAsync(cancellationToken);
             logger.LogInformation(
-                "Scan {RunId} scored {Count} listings in {Elapsed:0.#} s",
-                runId, toScore.Count, (time.GetUtcNow() - scoringStarted).TotalSeconds);
+                "Scan {RunId} scored {Count} listings in {Elapsed:0.#} s while searching",
+                runId, scoreRun.Scored, (time.GetUtcNow() - settleStarted).TotalSeconds);
 
             // Collapse the same role posted in several cities or on several boards into the best match.
             await UpdateStageAsync(db, run, "Merging duplicate listings", cancellationToken);
@@ -634,14 +930,15 @@ public sealed class ScanService(
                 foreach (var duplicate in mergedDuplicates)
                 {
                     newListings.RemoveAll(item => ReferenceEquals(item.Listing, duplicate));
-                    strongNewListings.RemoveAll(candidate => ReferenceEquals(candidate, duplicate));
-                    if (!termByListing.TryGetValue(duplicate, out var duplicateTerm)) continue;
+                    scoreRun.NewSet.Remove(duplicate);
+                    scoreRun.StrongNewListings.RemoveAll(candidate => ReferenceEquals(candidate, duplicate));
+                    if (!scoreRun.TermByListing.TryGetValue(duplicate, out var duplicateTerm)) continue;
                     var duplicateTermKey = SearchTermStats.Key(duplicateTerm);
                     if (duplicateTermKey.Length == 0) continue;
-                    scoredByTerm[duplicateTermKey] = Math.Max(0, scoredByTerm.GetValueOrDefault(duplicateTermKey) - 1);
-                    scoreSumByTerm[duplicateTermKey] = Math.Max(0, scoreSumByTerm.GetValueOrDefault(duplicateTermKey) - duplicate.Score);
-                    if (strongByTerm.ContainsKey(duplicateTermKey) && !duplicate.Excluded && duplicate.Eligibility != "mismatch" && duplicate.Score >= profile.MinScore)
-                        strongByTerm[duplicateTermKey] = Math.Max(0, strongByTerm[duplicateTermKey] - 1);
+                    scoreRun.ScoredByTerm[duplicateTermKey] = Math.Max(0, scoreRun.ScoredByTerm.GetValueOrDefault(duplicateTermKey) - 1);
+                    scoreRun.ScoreSumByTerm[duplicateTermKey] = Math.Max(0, scoreRun.ScoreSumByTerm.GetValueOrDefault(duplicateTermKey) - duplicate.Score);
+                    if (scoreRun.StrongByTerm.ContainsKey(duplicateTermKey) && !duplicate.Excluded && duplicate.Eligibility != "mismatch" && duplicate.Score >= profile.MinScore)
+                        scoreRun.StrongByTerm[duplicateTermKey] = Math.Max(0, scoreRun.StrongByTerm[duplicateTermKey] - 1);
                 }
                 AddIssue(issues, new ScanIssue(
                     "info",
@@ -658,7 +955,7 @@ public sealed class ScanService(
                 : null;
             run.FoundCount = found;
             run.NewCount = newListings.Count;
-            run.StrongMatchCount = strongNewListings.Count;
+            run.StrongMatchCount = scoreRun.StrongNewListings.Count;
             run.IssuesJson = WorkspaceJson.Write(issues);
             run.Stage = "done";
             run.FinishedAt = finished;
@@ -680,9 +977,9 @@ public sealed class ScanService(
                 var outcome = new ScanTermOutcome(
                     termCounts.GetValueOrDefault(term),
                     newByTerm.GetValueOrDefault(key),
-                    strongByTerm.GetValueOrDefault(key),
-                    scoredByTerm.GetValueOrDefault(key),
-                    scoreSumByTerm.GetValueOrDefault(key));
+                    scoreRun.StrongByTerm.GetValueOrDefault(key),
+                    scoreRun.ScoredByTerm.GetValueOrDefault(key),
+                    scoreRun.ScoreSumByTerm.GetValueOrDefault(key));
                 termOutcomes[key] = outcome;
                 var stat = priorStats.FirstOrDefault(row => string.Equals(row.TermKey, key, StringComparison.Ordinal));
                 if (stat is null)
@@ -700,7 +997,7 @@ public sealed class ScanService(
                         var outcome = termOutcomes[SearchTermStats.Key(term)];
                         return $"{term}: {outcome.Found} found, {outcome.Strong} strong";
                     })));
-            var topMatches = strongNewListings
+            var topMatches = scoreRun.StrongNewListings
                 .OrderByDescending(l => l.Score)
                 .ThenByDescending(l => l.PostedDate)
                 .ToList();
@@ -709,60 +1006,275 @@ public sealed class ScanService(
             await db.SaveChangesAsync(cancellationToken);
             logger.LogInformation(
                 "Scan {RunId} finished as {Status} in {Elapsed:0.#} s: {Found} found, {New} new, {Strong} strong, {Requests} requests",
-                runId, run.Status, (time.GetUtcNow() - started).TotalSeconds, found, newListings.Count, strongNewListings.Count, run.RequestsCount);
+                runId, run.Status, (time.GetUtcNow() - started).TotalSeconds, found, newListings.Count, scoreRun.StrongNewListings.Count, run.RequestsCount);
             _ = NotifyScanAsync(workspace, run, profile, topMatches);
-            _ = LearnSearchSkillAsync(workspace, profile, options, keywords, terms, termOutcomes, issues, strongNewListings.Count, found, skillContext);
+            _ = LearnSearchSkillAsync(workspace, profile, options, keywords, terms, termOutcomes, issues, scoreRun.StrongNewListings.Count, found, skillContext);
         }
         catch (OperationCanceledException)
         {
             // The counts saved with the last page stay; FinishCancelledAsync records the stop.
+            KeepUnsavedBatch(db, unsavedBatch);
+            try { await ScorePendingListingsAsync(db, workspace, run); }
+            catch (Exception scoreError) { logger.LogDebug(scoreError, "Could not score the listings of the stopped scan {RunId}", runId); }
             await FinishCancelledAsync(db, workspace, run, issues, started);
         }
         catch (Exception error)
         {
             if (error is not ScanSetupException) logger.LogWarning(error, "Scan {RunId} failed", runId);
             var message = error is ScanSetupException ? error.Message : "The scan failed: " + error.Message;
+            KeepUnsavedBatch(db, unsavedBatch);
+            try { await ScorePendingListingsAsync(db, workspace, run); }
+            catch (Exception scoreError) { logger.LogDebug(scoreError, "Could not score the listings of the failed scan {RunId}", runId); }
             await FinishFailedAsync(db, workspace, run, issues, started, message);
+        }
+        finally
+        {
+            await PersistBoardCooldownsAsync();
         }
     }
 
-    public static List<string> ResolveTerms(Workspace workspace, SearchProfile profile, SourceOptions options) =>
-        SearchQueryPlanner.Build(
-            workspace.Goal,
+    /// <summary>
+    /// Hands the batch a stopped or failed scan was completing to the context, so the listings it
+    /// already found are saved instead of being lost with the run.
+    /// </summary>
+    private static void KeepUnsavedBatch(AgentJobDb db, List<Listing> unsavedBatch)
+    {
+        foreach (var listing in unsavedBatch)
+        {
+            if (db.Entry(listing).State != EntityState.Detached) continue;
+            db.Listings.Add(listing);
+        }
+        unsavedBatch.Clear();
+    }
+
+    /// <summary>
+    /// The words a searched listing has to mention in its title or posting text to count as a
+    /// match for what the user asked for: every typed search keyword plus the role phrases and
+    /// skill names out of the "describe the job you want" box.
+    /// </summary>
+    private static List<string> ScoreKeywords(IReadOnlyList<string> terms, string? description)
+    {
+        var result = new List<string>();
+        foreach (var term in terms)
+        {
+            var cleaned = term?.Trim() ?? "";
+            if (cleaned.Length > 0 && !result.Contains(cleaned, StringComparer.OrdinalIgnoreCase)) result.Add(cleaned);
+        }
+        foreach (var keyword in SearchQueryPlanner.KeywordsFromDescription(description))
+            if (keyword.Length > 0 && !result.Contains(keyword, StringComparer.OrdinalIgnoreCase)) result.Add(keyword);
+        return result;
+    }
+
+    /// <summary>
+    /// The search terms of a workspace: the typed keywords one by one, with the description
+    /// keywords as fallback when the keyword box is empty and roles/goal as the last resort.
+    /// Nothing is planned, translated or AI-expanded on top.
+    /// </summary>
+    public static List<string> ResolveTerms(Workspace workspace, SearchProfile profile, SourceOptions options)
+    {
+        var terms = SearchQueryPlanner.SplitKeywords(options.Terms.Take(SourceOptions.MaxTerms));
+        if (terms.Count == 0) terms = SearchQueryPlanner.KeywordsFromDescription(options.Description);
+        if (terms.Count == 0) terms = SearchQueryPlanner.ResolveKeywords(workspace.Goal, [], profile.Roles);
+        return terms.Take(SourceOptions.MaxTerms).ToList();
+    }
+
+    /// <summary>
+    /// Preview of the search terms a scan would use, so the workspace dialog can turn a free-text
+    /// "describe the job you want" paragraph into keywords and AI-suggested queries before saving.
+    /// With <see cref="SuggestSearchTermsRequest.Exclude"/> set the same input is read as
+    /// "describe what you don't want" and the response lists exclusion keywords instead.
+    /// </summary>
+    public async Task<SuggestSearchTermsResponseDto> PreviewSearchTermsAsync(
+        Guid? workspaceId,
+        SuggestSearchTermsRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        Workspace? workspace = null;
+        if (workspaceId is { } id)
+        {
+            workspace = await db.Workspaces.AsNoTracking().FirstOrDefaultAsync(w => w.Id == id, cancellationToken)
+                ?? throw new NotFoundException("Workspace not found.");
+        }
+        var profile = WorkspaceJson.ReadProfile(workspace?.ProfileJson);
+        var options = WorkspaceJson.ReadSourceOptions(workspace?.SourceOptionsJson);
+        var country = !string.IsNullOrWhiteSpace(request.Country) ? request.Country!.Trim() : profile.Country;
+        var location = !string.IsNullOrWhiteSpace(request.Location)
+            ? request.Location!.Trim()
+            : options.ResolveLocation(profile);
+        var skillContext = SearchSkills.Resolve(options.Boards);
+        var cvText = !string.IsNullOrWhiteSpace(request.ResumeText)
+            ? WorkspaceResume.Clean(request.ResumeText)
+            : WorkspaceResume.ForAi(workspace);
+
+        if (request.Exclude)
+        {
+            var excludeText = (request.Description ?? profile.ExcludeDescription ?? "").Trim();
+            var deterministic = SearchQueryPlanner.ExcludeKeywordsFromDescription(excludeText);
+            IReadOnlyList<string> suggested = deterministic;
+            var aiUsed = false;
+            if (assistant is not null && excludeText.Length > 0)
+            {
+                var extra = await assistant.SuggestExcludeKeywordsAsync(excludeText, location ?? "", country, cancellationToken);
+                var merged = deterministic.Concat(extra).Distinct(StringComparer.OrdinalIgnoreCase).Take(SourceOptions.MaxTerms).ToList();
+                aiUsed = merged.Count > deterministic.Count;
+                suggested = merged;
+            }
+            return new SuggestSearchTermsResponseDto(deterministic, suggested, aiUsed);
+        }
+
+        var description = (request.Description ?? options.Description ?? "").Trim();
+        var plan = SearchQueryPlanner.Build(
+            workspace?.Goal,
             options.Terms,
             profile.Roles,
-            options.ResolveLocation(profile),
-            profile.Country,
-            workspace.CvText).Queries.ToList();
+            location,
+            country,
+            cvText,
+            description);
+        var aiTerms = await SuggestSearchTermsAsync(
+            assistant, cvText, profile, plan.Keywords, options.Boards, location, country, skillContext, [], [], cancellationToken, description);
+        var terms = SearchQueryPlanner.Compose(plan.Primary, aiTerms, plan.Expansions, SourceOptions.MaxTerms).ToList();
+        return new SuggestSearchTermsResponseDto(plan.Keywords, terms, aiTerms.Count > 0);
+    }
+
+    /// <summary>
+    /// Drafts the free-text search brief from the workspace CV and profile for the settings dialog:
+    /// "describe the job you want", or "describe what you don't want" when the request asks for the
+    /// exclusion box. The AI assistant writes it when enabled; otherwise (or when the reply is
+    /// unusable) a deterministic paragraph is assembled from the profile and CV skills.
+    /// </summary>
+    public async Task<DraftDescriptionResponseDto> DraftDescriptionAsync(
+        Guid? workspaceId,
+        DraftDescriptionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        Workspace? workspace = null;
+        if (workspaceId is { } id)
+        {
+            workspace = await db.Workspaces.AsNoTracking().FirstOrDefaultAsync(w => w.Id == id, cancellationToken)
+                ?? throw new NotFoundException("Workspace not found.");
+        }
+        var profile = WorkspaceJson.ReadProfile(workspace?.ProfileJson);
+        var options = WorkspaceJson.ReadSourceOptions(workspace?.SourceOptionsJson);
+        var country = !string.IsNullOrWhiteSpace(request.Country) ? request.Country!.Trim() : profile.Country;
+        var location = !string.IsNullOrWhiteSpace(request.Location)
+            ? request.Location!.Trim()
+            : options.ResolveLocation(profile) ?? "";
+        var cvText = !string.IsNullOrWhiteSpace(request.ResumeText)
+            ? WorkspaceResume.Clean(request.ResumeText)
+            : WorkspaceResume.ForAi(workspace);
+        var current = (request.Description ?? "").Trim();
+        var want = (request.WantDescription ?? options.Description ?? "").Trim();
+        // The dialog may send unsaved box values: draft from the live filters, not only what was saved.
+        var liveTerms = request.Terms is { Count: > 0 } ? request.Terms : options.Terms;
+        var liveBoards = request.Boards is { Count: > 0 } ? request.Boards : options.Boards;
+        var liveExcludeDescription = request.ExcludeDescription ?? profile.ExcludeDescription;
+        var liveSeniority = !string.IsNullOrWhiteSpace(request.Seniority) ? request.Seniority!.Trim() : profile.Seniority;
+        var liveWorkModes = request.WorkModes is { Count: > 0 } ? request.WorkModes : profile.WorkModes;
+        // Ground the brief in what the desk actually searches and scores so the "Match skills"
+        // box (title match, job skills, search keywords) lines up with the drafted text.
+        var keywords = SearchQueryPlanner.IntentKeywords(workspace?.Goal, liveTerms, profile.Roles, description: want);
+        var exclusions = (request.ExcludeKeywords ?? profile.ExcludeKeywords)
+            .Concat(SearchQueryPlanner.ExcludeKeywordsFromDescription(liveExcludeDescription))
+            .Where(keyword => !string.IsNullOrWhiteSpace(keyword))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        IReadOnlyList<string> topTitles = [];
+        if (workspace is not null)
+        {
+            var titles = await db.Listings.AsNoTracking()
+                .Where(listing => listing.WorkspaceId == workspace.Id && !listing.Excluded && listing.Score > 0)
+                .OrderByDescending(listing => listing.Score)
+                .Take(40)
+                .Select(listing => new { listing.Title, listing.Company })
+                .ToListAsync(cancellationToken);
+            topTitles = titles
+                .Select(row => row.Title.Trim())
+                .Where(title => title.Length is > 2 and <= 120)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(10)
+                .ToList();
+        }
+        var search = new SearchBriefContext(
+            keywords,
+            SearchSkills.ResolveNames(liveBoards),
+            location,
+            request.HoursOld ?? options.HoursOld,
+            request.RemoteOnly ?? options.RemoteOnly,
+            request.JobType ?? options.JobType,
+            exclusions,
+            topTitles);
+
+        string? drafted = null;
+        if (assistant is not null && (cvText.Length > 0 || profile.Roles.Count > 0 || profile.Skills.Count > 0))
+        {
+            try
+            {
+                drafted = await assistant.DraftSearchDescriptionAsync(
+                    cvText,
+                    profile.Roles,
+                    profile.Skills,
+                    liveSeniority,
+                    location,
+                    country,
+                    liveWorkModes,
+                    profile.MinSalary is { } salary ? (int)Math.Round(salary) : null,
+                    profile.Currency,
+                    current,
+                    request.Exclude ? want : "",
+                    request.Exclude,
+                    search,
+                    cancellationToken);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                drafted = null;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(drafted))
+            return new DraftDescriptionResponseDto(drafted.Trim(), true);
+
+        var fallback = request.Exclude
+            ? SearchBriefDraft.Exclude(profile, options, cvText, location)
+            : SearchBriefDraft.Want(profile, options, cvText, location);
+        if (fallback.Length == 0)
+            throw new ValidationProblemException("Paste your resume text in the workspace settings first so a description can be drafted.");
+        return new DraftDescriptionResponseDto(fallback, false);
+    }
 
     /// <summary>Asks the AI assistant for extra search terms; any failure leaves the deterministic plan untouched.</summary>
     private static async Task<IReadOnlyList<string>> SuggestSearchTermsAsync(
         AiAssistantService? assistant,
-        Workspace workspace,
+        string? cvText,
         SearchProfile profile,
         IReadOnlyList<string> keywords,
-        SourceOptions options,
+        IReadOnlyList<string> boards,
         string? location,
+        string country,
         string skillContext,
         IReadOnlyList<string> provenTerms,
         IReadOnlyList<string> avoidedTerms,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string description = "")
     {
-        if (assistant is null || keywords.Count == 0) return [];
+        if (assistant is null || (keywords.Count == 0 && string.IsNullOrWhiteSpace(description))) return [];
         try
         {
             return await assistant.SuggestSearchTermsAsync(
                 keywords,
                 profile.Roles,
                 profile.Skills,
-                workspace.CvText,
+                cvText ?? "",
                 location ?? "",
-                profile.Country,
-                options.Boards,
+                country,
+                boards,
                 skillContext,
                 provenTerms,
                 avoidedTerms,
-                cancellationToken);
+                cancellationToken,
+                description);
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
@@ -828,9 +1340,115 @@ public sealed class ScanService(
         }
     }
 
+    /// <summary>
+    /// Removes every listing of a workspace together with the rows that point at them
+    /// (application attempts and their questions, batch items, contacts), so a new scan can
+    /// rebuild the feed from scratch without leaving dangling references.
+    /// </summary>
+    private static async Task<int> ClearListingsAsync(AgentJobDb db, Guid workspaceId, CancellationToken cancellationToken)
+    {
+        var listingIds = db.Listings.Where(l => l.WorkspaceId == workspaceId).Select(l => l.Id);
+        await db.ApplicationQuestions
+            .Where(q => listingIds.Contains(q.ListingId) || db.ApplicationAttempts.Any(a => a.Id == q.AttemptId && a.WorkspaceId == workspaceId))
+            .ExecuteDeleteAsync(cancellationToken);
+        await db.ApplicationBatchItems
+            .Where(i => listingIds.Contains(i.ListingId) || db.ApplicationBatches.Any(b => b.Id == i.BatchId && b.WorkspaceId == workspaceId))
+            .ExecuteDeleteAsync(cancellationToken);
+        await db.ApplicationBatches.Where(b => b.WorkspaceId == workspaceId).ExecuteDeleteAsync(cancellationToken);
+        await db.ApplicationAttempts.Where(a => a.WorkspaceId == workspaceId || listingIds.Contains(a.ListingId))
+            .ExecuteDeleteAsync(cancellationToken);
+        await db.Contacts.Where(c => c.WorkspaceId == workspaceId || listingIds.Contains(c.ListingId))
+            .ExecuteDeleteAsync(cancellationToken);
+        return await db.Listings.Where(l => l.WorkspaceId == workspaceId).ExecuteDeleteAsync(cancellationToken);
+    }
+
     private static void AddIssue(List<ScanIssue> issues, ScanIssue issue)
     {
         if (!issues.Contains(issue)) issues.Add(issue);
+    }
+
+    /// <summary>
+    /// Drops the countdown rows of a board. A board has at most one wait row at a time: the retry
+    /// pause of a batch, the cooldown between two batches and the "pausing, then continuing" note
+    /// describe the same wait, and an older one would keep counting down after the board moved on.
+    /// </summary>
+    private static void ClearBoardWaitIssues(List<ScanIssue> issues, string board) =>
+        issues.RemoveAll(issue =>
+            issue.Severity == "warning" &&
+            issue.RetryAt is not null &&
+            string.Equals(issue.Board, board, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Copies the issues into the run row, so the desk can show batches while the scan runs.</summary>
+    private static void PersistIssues(AgentJobDb db, ScanRun run, List<ScanIssue> issues) =>
+        run.IssuesJson = WorkspaceJson.Write(issues);
+
+    /// <summary>
+    /// Fetches the batches of one term side by side: <paramref name="parallel"/> calls that start at
+    /// offset, offset + page size and so on. A board that takes several batches at once shares the
+    /// wait instead of each batch starting only after the one before it returned.
+    /// </summary>
+    private static async Task<List<CrawlerSearchResponse>> SearchBatchAsync(
+        ICrawlerSearchProvider provider,
+        CrawlerSearchRequest request,
+        int parallel,
+        int offset,
+        int pageSize,
+        Func<int, int> subSize,
+        CancellationToken cancellationToken)
+    {
+        if (parallel <= 1) return [await provider.SearchAsync(request, cancellationToken)];
+        var responses = await Task.WhenAll(Enumerable.Range(0, parallel).Select(index =>
+            provider.SearchAsync(
+                request with
+                {
+                    Offset = offset + index * pageSize,
+                    ResultsWanted = subSize(index),
+                },
+                cancellationToken)));
+        return [.. responses];
+    }
+
+    /// <summary>Distinct jobs one board call delivered for the site (a page can repeat a posting).</summary>
+    private static int BoardJobCount(CrawlerSearchResponse page, string site) =>
+        page.Jobs
+            .Where(job => string.Equals(string.IsNullOrWhiteSpace(job.Site) ? site : job.Site, site, StringComparison.OrdinalIgnoreCase))
+            .Select(job => string.IsNullOrEmpty(job.Id) ? job.JobUrl : job.Id)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count();
+
+    /// <summary>
+    /// Distinct jobs a board already delivered in this batch (across the attempts so far), so a
+    /// rate-limit pause can say how much of the batch is safe.
+    /// </summary>
+    private static int KeptJobs(List<CrawlerSearchResponse> attempts, string site) =>
+        attempts
+            .SelectMany(attempt => attempt.Jobs)
+            .Where(job => string.Equals(string.IsNullOrWhiteSpace(job.Site) ? site : job.Site, site, StringComparison.OrdinalIgnoreCase))
+            .Select(job => string.IsNullOrEmpty(job.Id) ? job.JobUrl : job.Id)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count();
+
+    /// <summary>
+    /// The green box of one finished board batch: what the provider delivered and, when it stayed
+    /// below the request, the reason that applies (board limit or the LinkedIn batch cap).
+    /// </summary>
+    /// <summary>
+    /// One success row per board and term. LinkedIn is read in small batches so the desk fills
+    /// while the scan runs, so the row carries the running total instead of one row per batch.
+    /// </summary>
+    private static void AddBatchIssue(List<ScanIssue> issues, string board, string term, int returned, int asked, int total, int batches)
+    {
+        issues.RemoveAll(issue =>
+            issue.Severity == "success" &&
+            string.Equals(issue.Board, board, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(issue.Term, term, StringComparison.OrdinalIgnoreCase));
+        var jobs = $"{returned} job{(returned == 1 ? "" : "s")}";
+        var message = batches > 1
+            ? $"{total} job{(total == 1 ? "" : "s")} returned in {batches} batches."
+            : returned >= asked
+                ? $"{jobs} returned."
+                : $"{jobs} returned of {asked} requested.";
+        AddIssue(issues, new ScanIssue("success", board, term, message));
     }
 
     private static bool IsRateLimitMessage(string? message) =>
@@ -841,36 +1459,152 @@ public sealed class ScanService(
          message.Contains("blocked", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Records one board error. A rate limit drops the board for the rest of the run and starts
-    /// the cooldown; any other error drops it for this term only, so the next term retries it
-    /// until it fails <paramref name="maxFailures"/> times in a row.
+    /// A throttled board does not always answer HTTP 429: it stalls the page read until the
+    /// crawler times out. That is the same rate limit, so it takes the same cooldown and the same batch is
+    /// asked again afterwards instead of the board being dropped for the rest of the scan.
     /// </summary>
-    private void RecordBoardFailure(
+    private static bool IsThrottleMessage(string? message) =>
+        IsRateLimitMessage(message) ||
+        (!string.IsNullOrWhiteSpace(message) &&
+         (message.Contains("did not answer in time", StringComparison.OrdinalIgnoreCase) ||
+          message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+          message.Contains("timeout", StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>
+    /// Crawler errors can carry a transport traceback line. Keep only what explains the
+    /// failure to the user: a dead proxy, a rate limit, a timeout or a plain connection failure.
+    /// </summary>
+    private static string ReadableBoardError(string? message)
+    {
+        var text = (message ?? "").Trim();
+        if (text.Length == 0) return "The board did not answer.";
+        if (text.Contains("ProxyError", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("Unable to connect to proxy", StringComparison.OrdinalIgnoreCase))
+            return "The proxy did not answer, so the board could not be reached.";
+        if (IsRateLimitMessage(text))
+        {
+            // A 403 carries a bot wall (Glassdoor's "Security" check) while a 429 is a rate limit:
+            // the report keeps the code the board actually answered.
+            var code = StatusCodeIn(text);
+            if (code == 403) return "HTTP 403: the board refused the request (bot wall).";
+            return "HTTP 429: the board blocked the request (rate limit).";
+        }
+        if (text.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("Timeout", StringComparison.OrdinalIgnoreCase))
+            return "The board did not answer in time.";
+        if (text.Contains("Max retries exceeded", StringComparison.OrdinalIgnoreCase))
+            return "The board could not be reached (connection failed).";
+        return text.Length <= 220 ? text : text[..220] + "…";
+    }
+
+    /// <summary>The HTTP status a crawler message names, if any ("response status code 403").</summary>
+    private static int StatusCodeIn(string text)
+    {
+        var match = Regex.Match(
+            text,
+            @"(?:status code|HTTP)\s*(\d{3})",
+            RegexOptions.IgnoreCase);
+        return match.Success && int.TryParse(match.Groups[1].Value, out var code) ? code : 0;
+    }
+
+    /// <summary>
+    /// Records one board error. A rate limit starts the cooldown and the board stays in the run:
+    /// the scan pauses and asks the same batch again once the cooldown is over. Any other error
+    /// drops the board for this term only, so the next term retries it until it fails
+    /// <paramref name="maxFailures"/> times in a row. Returns true when the error was a rate limit.
+    /// </summary>
+    private bool RecordBoardFailure(
         List<ScanIssue> issues,
         string board,
         string term,
         string message,
-        List<string> termSites,
+        HashSet<string> skippedBoards,
         List<string> activeSites,
         Dictionary<string, int> boardFailures,
         int maxFailures)
     {
         AddIssue(issues, new ScanIssue("error", board, term, message));
-        termSites.RemoveAll(site => string.Equals(site, board, StringComparison.OrdinalIgnoreCase));
-        if (IsRateLimitMessage(message))
+        // Only a board that actually rate limits is put on a cooldown. Indeed has no rate limit,
+        // so a 429-shaped answer there (a region block, a dead proxy) is a plain board failure:
+        // the board is skipped for the term and the next scan asks it again right away instead of
+        // waiting out a cooldown that cannot fix the reason.
+        if (IsThrottleMessage(message) && BoardStrategy.For(board).WaitsOutRateLimits)
         {
             MarkRateLimited(board);
-            activeSites.RemoveAll(site => string.Equals(site, board, StringComparison.OrdinalIgnoreCase));
-            return;
+            if (!IsRateLimited(board))
+            {
+                // No cooldown configured: a throttled or stalled read counts as a transient
+                // failure, so the board is skipped for this term only and asked again on the
+                // next one, like any other board error.
+                skippedBoards.Add(board);
+                var throttled = boardFailures.GetValueOrDefault(board) + 1;
+                boardFailures[board] = throttled;
+                if (throttled >= maxFailures)
+                    activeSites.RemoveAll(site => string.Equals(site, board, StringComparison.OrdinalIgnoreCase));
+                return false;
+            }
+            return true;
         }
+        skippedBoards.Add(board);
         var failures = boardFailures.GetValueOrDefault(board) + 1;
         boardFailures[board] = failures;
         if (failures >= maxFailures)
             activeSites.RemoveAll(site => string.Equals(site, board, StringComparison.OrdinalIgnoreCase));
+        return false;
     }
 
-    /// <summary>Splits a JobSpy tool error ("linkedin: reason; indeed: reason") into per-board reasons.</summary>
-    private static List<(string Board, string Message)> ParseToolErrors(string? message, IReadOnlyList<string> boards)
+    /// <summary>
+    /// Waits until a rate-limited board's cooldown is over. The desk shows the countdown, the
+    /// user can cut the wait short ("retry now") or drop the board for the run (skip).
+    /// </summary>
+    private async Task WaitForBoardCooldownAsync(
+        AgentJobDb db,
+        ScanRun run,
+        string term,
+        string board,
+        DateTimeOffset until,
+        List<ScanIssue> issues,
+        CancellationToken cancellationToken)
+    {
+        var wait = until - time.GetUtcNow();
+        if (wait <= TimeSpan.Zero) return;
+        var seconds = Math.Max(1, (int)Math.Round(wait.TotalSeconds));
+        ClearBoardWaitIssues(issues, board);
+        AddIssue(issues, new ScanIssue(
+            "warning",
+            board,
+            term,
+            $"{board} is cooling down; continuing with {term} in {Math.Ceiling(wait.TotalMinutes):0} min.",
+            RetryAt: until,
+            RetrySeconds: seconds));
+        run.IssuesJson = WorkspaceJson.Write(issues);
+        await UpdateStageAsync(db, run, $"Waiting for {board} cooldown before {term}", cancellationToken);
+        var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _retrySignals[run.WorkspaceId] = signal;
+        try
+        {
+            // A skipped board does not wait: its countdown row leaves the ribbon right away.
+            if (!IsBoardSkipped(run.WorkspaceId, board))
+            {
+                using var delaySource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                await Task.WhenAny(Task.Delay(wait, delaySource.Token), signal.Task);
+                await delaySource.CancelAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+        finally
+        {
+            _retrySignals.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(run.WorkspaceId, signal));
+        }
+        // The wait is over: the countdown row leaves the ribbon so the desk does not keep counting
+        // down for a board that is being searched again right now.
+        ClearBoardWaitIssues(issues, board);
+        run.IssuesJson = WorkspaceJson.Write(issues);
+        try { await db.SaveChangesAsync(cancellationToken); } catch (OperationCanceledException) { /* stopping */ }
+    }
+
+    /// <summary>Splits a crawler error ("linkedin: reason; indeed: reason") into per-board reasons.</summary>
+    private static List<(string Board, string Message)> ParseBoardErrors(string? message, IReadOnlyList<string> boards)
     {
         var result = new List<(string Board, string Message)>();
         if (string.IsNullOrWhiteSpace(message)) return result;
@@ -883,16 +1617,61 @@ public sealed class ScanService(
             result.Add((board, part[(colon + 1)..].Trim()));
         }
         if (result.Count > 0) return result;
-        if (boards.Count == 0) result.Add(("jobspy", message));
+        if (boards.Count == 0) result.Add(("crawler", message));
         else foreach (var board in boards) result.Add((board, message));
         return result;
     }
 
     private void MarkRateLimited(string board)
     {
-        var minutes = jobSpyOptions?.Value.RateLimitCooldownMinutes ?? 0;
+        var minutes = crawlerOptions?.Value.RateLimitCooldownMinutes ?? 0;
         if (minutes > 0)
             _rateLimitedUntil[board] = time.GetUtcNow().AddMinutes(minutes);
+    }
+
+    private const string BoardCooldownKey = "BoardCooldowns";
+
+    /// <summary>Cooldowns an earlier scan (or the app run before this one) wrote down.</summary>
+    private static async Task<Dictionary<string, DateTimeOffset>> ReadBoardCooldownsAsync(
+        AgentJobDb db,
+        CancellationToken cancellationToken)
+    {
+        var row = await db.AppSettings.AsNoTracking().FirstOrDefaultAsync(setting => setting.Key == BoardCooldownKey, cancellationToken);
+        if (string.IsNullOrWhiteSpace(row?.Value)) return [];
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset>>(row.Value, WorkspaceJson.Options) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>Keeps the 429 cooldown across app restarts so the next scan does not hit a blocked board.</summary>
+    private async Task PersistBoardCooldownsAsync()
+    {
+        try
+        {
+            var now = time.GetUtcNow();
+            var active = _rateLimitedUntil.Where(pair => pair.Value > now).ToDictionary(pair => pair.Key, pair => pair.Value);
+            await using var db = await dbFactory.CreateDbContextAsync();
+            var row = await db.AppSettings.FirstOrDefaultAsync(setting => setting.Key == BoardCooldownKey);
+            if (row is null)
+            {
+                if (active.Count == 0) return;
+                db.AppSettings.Add(new AppSetting { Key = BoardCooldownKey, Value = WorkspaceJson.Write(active) });
+            }
+            else
+            {
+                row.Value = active.Count == 0 ? "" : WorkspaceJson.Write(active);
+            }
+            await db.SaveChangesAsync();
+        }
+        catch (Exception error)
+        {
+            logger.LogDebug(error, "Could not save the board cooldown");
+        }
     }
 
     /// <summary>True while a board that answered HTTP 429 is being left alone.</summary>
@@ -900,143 +1679,660 @@ public sealed class ScanService(
         _rateLimitedUntil.TryGetValue(board, out var until) && until > time.GetUtcNow();
 
     /// <summary>
-    /// Pauses before asking a rate-limited board again. Boards such as LinkedIn answer HTTP 429
-    /// for a few seconds after a burst of page reads and recover without a proxy.
+    /// Pauses before asking a rate-limited board again. LinkedIn answers HTTP 429 for a burst of
+    /// page reads and recovers within about a minute without a proxy, so the pause grows with
+    /// every retry and the desk is told about the wait right away. Returns true when the user
+    /// skipped the board instead of waiting, so the caller drops it for the rest of the run.
     /// </summary>
-    private async Task PauseForRateLimitAsync(
+    private async Task<bool> PauseForRateLimitAsync(
         AgentJobDb db,
         ScanRun run,
         string term,
-        IReadOnlyList<string> boards,
+        string board,
         int attempt,
+        int maxRetries,
         TimeSpan baseDelay,
+        List<ScanIssue> issues,
+        int keptJobs,
         CancellationToken cancellationToken)
     {
         var wait = TimeSpan.FromTicks(baseDelay.Ticks * attempt);
+        // The retry time travels with the issue so the desk can count down to it; the jobs the
+        // board already delivered come along so the pause says how much of the batch survived.
+        var kept = keptJobs > 0
+            ? $" {keptJobs} job{(keptJobs == 1 ? "" : "s")} from the batch kept."
+            : "";
+        ClearBoardWaitIssues(issues, board);
+        AddIssue(issues, new ScanIssue(
+            "warning",
+            board,
+            term,
+            $"{board} asked us to slow down (HTTP 429). Waiting {wait.TotalSeconds:0} s before retry {attempt} of {maxRetries}.{kept}",
+            RetryAt: time.GetUtcNow() + wait,
+            RetrySeconds: Math.Max(1, (int)Math.Round(wait.TotalSeconds))));
+        run.IssuesJson = WorkspaceJson.Write(issues);
         await UpdateStageAsync(
             db,
             run,
-            $"Waiting for {string.Join(", ", boards)} to slow down before retrying {term} (attempt {attempt + 1})",
+            $"Waiting for {board} to slow down before retrying {term} (attempt {attempt + 1})",
             cancellationToken);
-        if (wait > TimeSpan.Zero)
-            await Task.Delay(wait, cancellationToken);
+        var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _retrySignals[run.WorkspaceId] = signal;
+        try
+        {
+            if (IsBoardSkipped(run.WorkspaceId, board)) return true;
+            if (wait > TimeSpan.Zero)
+            {
+                using var delaySource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                await Task.WhenAny(Task.Delay(wait, delaySource.Token), signal.Task);
+                await delaySource.CancelAsync();
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            _retrySignals.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(run.WorkspaceId, signal));
+        }
+        // The pause is over: the countdown row leaves the ribbon while the batch is asked again.
+        ClearBoardWaitIssues(issues, board);
+        run.IssuesJson = WorkspaceJson.Write(issues);
+        try { await db.SaveChangesAsync(cancellationToken); } catch (OperationCanceledException) { /* stopping */ }
+        return IsBoardSkipped(run.WorkspaceId, board);
     }
 
     /// <summary>
-    /// Reads the public LinkedIn job pages of the listings that have no company logo (or no
-    /// description yet). LinkedIn previews from JobSpy never contain either, so this is what puts
-    /// the real company picture on every card. Requests are spaced out, HTTP 429 pauses and stops
-    /// the step instead of losing the listings, and the step never runs longer than the configured
-    /// budget so a scan stays quick.
+    /// Completes one batch as soon as it arrives: reads its LinkedIn job pages (company picture,
+    /// full description, posting age, applicants), fills in the company logo, replaces run-on
+    /// board descriptions with the posting's own structured text and scores it. So a card is
+    /// finished while the scan is still searching instead of after the whole run.
+    /// </summary>
+    private async Task EnrichBatchAsync(
+        AgentJobDb db,
+        ScanRun? run,
+        IReadOnlyList<Listing> batch,
+        IReadOnlyList<Listing> existing,
+        SourceOptions options,
+        List<ScanIssue> issues,
+        BatchEnrichment enrichment,
+        CancellationToken cancellationToken,
+        bool patient = false)
+    {
+        if (batch.Count == 0) return;
+
+        // The Apply button leaves the job board: for listings whose board record carries no apply
+        // link, find the employer's own posting page. The lookup reads employer sites and careers
+        // pages (not the boards), so it starts right away and runs alongside the LinkedIn page
+        // reads of the batch: the two slow steps wait on different hosts instead of in turn, and
+        // a listing arrives at the desk with its Apply link already stored. Any listing the shared
+        // budget could not reach is picked up by the background polish.
+        // The lookup of a live batch gets a short allowance: a web search and a few page reads per
+        // listing would otherwise hold the search up for minutes. What it does not reach is filled
+        // in by the background polish right after the scan.
+        Task<int>? applyTask = null;
+        if (applyUrls is not null)
+        {
+            var applyBudget = run is null || patient
+                ? enrichment.ApplyPages
+                : new LookupBudget(
+                    Math.Min(enrichment.ApplyPages.Limit, ScanApplyRequests),
+                    TimeSpan.FromSeconds(Math.Min(
+                        ScanApplySeconds,
+                        Math.Max(1, crawlerOptions?.Value.ApplyPageBudgetSeconds ?? ScanApplySeconds))),
+                    time);
+            applyTask = applyUrls.FillAsync(batch, applyBudget, cancellationToken);
+        }
+
+        try
+        {
+            // LinkedIn previews carry no company logo and no description: read the public job pages of
+            // this batch (and of earlier batches the page allowance left over) before scoring so the
+            // text improves the score.
+            if (linkedInPages is not null && !enrichment.LinkedInPagesStopped &&
+                (batch.Any(IsLinkedIn) || enrichment.LinkedInPending.Count > 0))
+            {
+                enrichment.LinkedInPending.RemoveAll(listing => !existing.Contains(listing));
+                var pages = new LookupBudget(
+                    Math.Max(0, options.MaxDetailsPerRun),
+                    // The polish pauses through rate limits, so its page allowance has to outlast them.
+                    patient
+                        ? TimeSpan.FromMinutes(60)
+                        : TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.LinkedInPageBudgetSeconds ?? 0)),
+                    time);
+                await EnrichLinkedInAsync(db, run, batch, options, issues, enrichment, pages, patient, cancellationToken);
+            }
+
+            // Company pictures: share logos already known for a company across its listings (any
+            // board), then read the public LinkedIn company page and the employer's own website for
+            // the companies that still have none.
+            if (companyLogos is not null)
+            {
+                await ReportStageAsync(db, run, "Filling company logos", cancellationToken);
+                await companyLogos.FetchMissingLogosAsync(
+                    db,
+                    batch,
+                    issues,
+                    run is null ? null : stage => UpdateStageAsync(db, run, stage, cancellationToken),
+                    cancellationToken,
+                    companyBudget: enrichment.CompanyPages,
+                    websiteBudget: enrichment.WebsiteLogos);
+            }
+
+            // Indeed and Glassdoor records arrive as one run-on line. Read the application page of
+            // such a listing once: its JSON-LD carries the posting as HTML, so the reader can show
+            // headings, paragraphs and bullets like it does for LinkedIn.
+            if (descriptions is not null)
+            {
+                await ReportStageAsync(db, run, "Reading posting pages", cancellationToken);
+                await descriptions.HealListingsAsync(
+                    batch,
+                    cancellationToken: cancellationToken,
+                    pagesBudget: enrichment.DescriptionPages);
+            }
+        }
+        catch
+        {
+            // The apply lookup started above would otherwise finish unnoticed when a step of the
+            // batch fails or the scan is stopped.
+            if (applyTask is not null) await ObserveAsync(applyTask);
+            throw;
+        }
+
+        if (applyTask is not null)
+        {
+            await ReportStageAsync(db, run, "Finding employer job pages", cancellationToken);
+            await applyTask;
+        }
+    }
+
+    /// <summary>Awaits a background step whose outcome is already reported by the step that failed.</summary>
+    private static async Task ObserveAsync(Task task)
+    {
+        try { await task; }
+        catch (Exception) { /* the failure that left the batch is the one that is reported */ }
+    }
+
+    /// <summary>
+    /// Scores the new listings of one batch as soon as it is enriched: the feed order and the
+    /// match score are visible while the scan runs, and a listing that is about neither the typed
+    /// keywords nor the description (or scores below the minimum save score) is dropped right
+    /// away. The counters live on <see cref="ScoreRun"/> and are read when the scan ends.
+    /// </summary>
+    private async Task ScoreBatchAsync(
+        AgentJobDb db,
+        ScanRun run,
+        ScoreRun scoreRun,
+        IReadOnlyList<Listing> batch,
+        List<Listing> existing,
+        List<NewListing> newListings,
+        Dictionary<string, Listing> byKey,
+        CancellationToken cancellationToken)
+    {
+        if (batch.Count == 0) return;
+        await UpdateStageAsync(db, run, $"Scoring {batch.Count} new listing{(batch.Count == 1 ? "" : "s")}", cancellationToken);
+        foreach (var listing in batch)
+        {
+            scoreRun.Scored++;
+            var text = ListingMapping.ToText(listing);
+            // Only a posting that has its text can be judged: a preview without a description is
+            // kept, because the board matched it and the title alone often says nothing (ads such
+            // as "Backend Engineer (m/w/d)" name the stack only in the posting text).
+            if (scoreRun.NewSet.Contains(listing) && !string.IsNullOrWhiteSpace(listing.Description) &&
+                !ScoreEngine.MatchesTitleOrDescription(text, scoreRun.MatchKeywords))
+            {
+                scoreRun.NotMatching++;
+                DropListing(db, listing, existing, newListings, byKey, scoreRun.NewSet);
+                continue;
+            }
+            var result = scorer.Score(text, scoreRun.Profile, scoreRun.Today, scoreRun.Context);
+            if (scoreRun.NewSet.Contains(listing) && scoreRun.Profile.SaveMinScore is > 0 &&
+                result.Total < scoreRun.Profile.SaveMinScore.Value)
+            {
+                // Below the minimum save score: do not keep the new listing.
+                scoreRun.BelowSaveScore++;
+                DropListing(db, listing, existing, newListings, byKey, scoreRun.NewSet);
+                continue;
+            }
+            ListingMapping.StoreScore(listing, result);
+            if (scoreRun.WriteCoverLetters && string.IsNullOrWhiteSpace(listing.CoverLetter))
+            {
+                listing.CoverLetter = CoverLetterGenerator.Generate(
+                    listing, scoreRun.Workspace, scoreRun.Profile, WorkspaceResume.ForAi(scoreRun.Workspace), scoreRun.Today);
+                listing.CoverLetterUpdatedAt = time.GetUtcNow();
+            }
+            if (!scoreRun.NewSet.Contains(listing)) continue;
+            var originTermKey = scoreRun.TermByListing.TryGetValue(listing, out var originTerm) ? SearchTermStats.Key(originTerm) : "";
+            if (originTermKey.Length > 0)
+            {
+                scoreRun.ScoredByTerm[originTermKey] = scoreRun.ScoredByTerm.GetValueOrDefault(originTermKey) + 1;
+                scoreRun.ScoreSumByTerm[originTermKey] = scoreRun.ScoreSumByTerm.GetValueOrDefault(originTermKey) + result.Total;
+            }
+            if (!result.Excluded && result.Eligibility != "mismatch" && result.Total >= scoreRun.Profile.MinScore)
+            {
+                scoreRun.StrongNewListings.Add(listing);
+                if (originTermKey.Length > 0)
+                    scoreRun.StrongByTerm[originTermKey] = scoreRun.StrongByTerm.GetValueOrDefault(originTermKey) + 1;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Drops the new listings of a batch whose card preview already shows that the posting is
+    /// about neither the search keywords nor the description, so the posting page (the slow
+    /// step of a batch) is only read for listings worth reading. A preview without text is kept,
+    /// because the board matched it and the title alone often says nothing.
+    /// </summary>
+    private static void DropNonMatchingPreviews(
+        List<Listing> batch,
+        ScoreRun scoreRun,
+        List<Listing> existing,
+        List<NewListing> newListings,
+        Dictionary<string, Listing> byKey)
+    {
+        if (batch.Count == 0 || scoreRun.MatchKeywords.Count == 0) return;
+        foreach (var listing in batch.ToList())
+        {
+            if (!scoreRun.NewSet.Contains(listing)) continue;
+            if (string.IsNullOrWhiteSpace(listing.Description)) continue;
+            if (ScoreEngine.MatchesTitleOrDescription(ListingMapping.ToText(listing), scoreRun.MatchKeywords)) continue;
+            scoreRun.NotMatching++;
+            DropListing(scoreRun.Db, listing, existing, newListings, byKey, scoreRun.NewSet);
+            batch.Remove(listing);
+        }
+    }
+
+    /// <summary>Removes a dropped listing from the scan's collection and from the saved feed.</summary>
+    private static void DropListing(
+        AgentJobDb db,
+        Listing listing,
+        List<Listing> existing,
+        List<NewListing> newListings,
+        Dictionary<string, Listing> byKey,
+        HashSet<Listing> newSet)
+    {
+        // A listing of the current batch is not in the context yet; only a stored one is removed.
+        var entry = db.Entry(listing);
+        if (entry.State != EntityState.Detached) db.Listings.Remove(listing);
+        existing.Remove(listing);
+        newListings.RemoveAll(item => ReferenceEquals(item.Listing, listing));
+        newSet.Remove(listing);
+        // The key stays in the seen set so a later page that repeats the same posting does not
+        // bring it back; only the lookup loses the dropped object.
+        foreach (var pair in byKey.Where(pair => ReferenceEquals(pair.Value, listing)).ToList())
+            byKey.Remove(pair.Key);
+    }
+
+    private static async Task ReportStageAsync(
+        AgentJobDb db,
+        ScanRun? run,
+        string stage,
+        CancellationToken cancellationToken)
+    {
+        if (run is not null) await UpdateStageAsync(db, run, stage, cancellationToken);
+    }
+
+    private static bool IsLinkedIn(Listing listing) =>
+        string.Equals(listing.Source, "linkedin", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Reads the public LinkedIn job pages of the listings of one batch that have no company
+    /// logo, no description or no applicant count yet. LinkedIn previews never contain them, so
+    /// this is what puts the real company picture and the full posting text on the card. Pages
+    /// are spaced out, an HTTP 429 ends the page reads for the run instead of losing the
+    /// listings, and the pages one batch may read are capped so the search keeps moving; what is
+    /// left over is read with the next batch.
     /// </summary>
     private async Task EnrichLinkedInAsync(
         AgentJobDb db,
-        ScanRun run,
-        IReadOnlyList<Listing> existing,
-        HashSet<Listing> newSet,
+        ScanRun? run,
+        IReadOnlyList<Listing> batch,
         SourceOptions options,
         List<ScanIssue> issues,
-        int maxPages,
+        BatchEnrichment walk,
+        LookupBudget budget,
+        bool patient,
         CancellationToken cancellationToken)
     {
-        if (linkedInPages is null) return;
-        if (IsRateLimited("linkedin"))
+        if (linkedInPages is null || budget.Limit <= 0) return;
+        // The polish paces its own reads: waiting a whole cooldown between two chunks would cost
+        // more than the single blocked page that set it.
+        if (!patient && IsRateLimited("linkedin"))
         {
-            // Reading listing pages right after a search 429 only extends the block.
-            AddIssue(issues, new ScanIssue(
-                "info",
-                "linkedin",
-                null,
-                "LinkedIn is cooling down after a rate limit; listing pages and their logos are read on the next scan."));
-            return;
-        }
-        var now = time.GetUtcNow();
-        var candidates = existing
-            .Where(listing => string.Equals(listing.Source, "linkedin", StringComparison.OrdinalIgnoreCase))
-            .Where(listing => ListingScope.IsTracked(listing.Source, listing.PostedDate, options, now))
-            .Where(listing => LinkedInJobPageClient.JobIdFrom(listing) is not null)
-            .Where(listing => string.IsNullOrWhiteSpace(listing.CompanyLogo) ||
-                (options.FetchDescriptions && string.IsNullOrWhiteSpace(listing.Description)))
-            .OrderByDescending(listing => newSet.Contains(listing))
-            .ThenByDescending(listing => listing.Score)
-            .ThenByDescending(listing => listing.PostedDate)
-            .Take(maxPages)
-            .ToList();
-        if (candidates.Count == 0) return;
-
-        var delay = TimeSpan.FromMilliseconds(Math.Max(0, jobSpyOptions?.Value.LinkedInPageDelayMilliseconds ?? 0));
-        var retryDelay = TimeSpan.FromSeconds(Math.Max(0, jobSpyOptions?.Value.RateLimitRetryDelaySeconds ?? 0));
-        var budget = TimeSpan.FromSeconds(Math.Max(0, jobSpyOptions?.Value.LinkedInPageBudgetSeconds ?? 0));
-        var maxRetries = Math.Max(0, jobSpyOptions?.Value.RateLimitRetryCount ?? 0);
-        var stepStarted = time.GetUtcNow();
-        var lastCall = DateTimeOffset.MinValue;
-        var updated = 0;
-        var read = 0;
-        var stopped = "";
-        foreach (var listing in candidates)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var jobId = LinkedInJobPageClient.JobIdFrom(listing);
-            if (jobId is null) continue;
-            if (budget > TimeSpan.Zero && time.GetUtcNow() - stepStarted >= budget)
+            // Reading listing pages right after a search 429 only extends the block, so the rest is
+            // waited out first: the pages carry the logo, the applicants and the description.
+            var until = _rateLimitedUntil.TryGetValue("linkedin", out var known) ? known : time.GetUtcNow();
+            var wait = until - time.GetUtcNow();
+            if (wait > TimeSpan.Zero)
             {
                 AddIssue(issues, new ScanIssue(
                     "info",
                     "linkedin",
                     null,
-                    $"Stopped reading LinkedIn pages after {budget.TotalSeconds:0} s; {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read on the next scan."));
-                break;
+                    $"LinkedIn is cooling down; listing pages and their logos are read in {Math.Ceiling(wait.TotalMinutes):0} min."));
+                await ReportStageAsync(db, run, "Waiting for linkedin cooldown before reading listing pages", cancellationToken);
+                await Task.Delay(wait, cancellationToken);
+                ClearBoardWaitIssues(issues, "linkedin");
             }
-            await UpdateStageAsync(db, run, $"Reading LinkedIn listing pages ({read + 1} of {candidates.Count})", cancellationToken);
-            LinkedInPageResult result = new(LinkedInPageStatus.Failed, null);
-            for (var attempt = 0; attempt <= maxRetries; attempt++)
+        }
+        var now = time.GetUtcNow();
+        bool NeedsPage(Listing listing) =>
+            LinkedInJobPageClient.JobIdFrom(listing) is not null &&
+            ListingScope.IsTracked(listing.Source, listing.PostedDate, options, now) &&
+            (string.IsNullOrWhiteSpace(listing.CompanyLogo) ||
+             string.IsNullOrWhiteSpace(listing.ApplicantsText) ||
+             !LinkedInPageMapping.LooksStructured(listing.Description));
+        // Listings an earlier batch left over come first, so no listing waits forever, then this
+        // batch's own previews.
+        var candidates = walk.LinkedInPending
+            .Where(IsLinkedIn)
+            .Where(NeedsPage)
+            .Concat(batch.Where(IsLinkedIn).Where(NeedsPage))
+            .Distinct<Listing>(ReferenceEqualityComparer.Instance)
+            .ToList();
+        walk.LinkedInPending.Clear();
+        if (candidates.Count == 0) return;
+
+        if (patient)
+        {
+            await EnrichLinkedInPatientAsync(db, candidates, options, issues, walk, budget, cancellationToken);
+            return;
+        }
+
+        var delay = TimeSpan.FromMilliseconds(Math.Max(0, crawlerOptions?.Value.LinkedInPageDelayMilliseconds ?? 0));
+        var retryDelay = TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.RateLimitRetryDelaySeconds ?? 0));
+        var cooldown = TimeSpan.FromMinutes(Math.Max(0, crawlerOptions?.Value.RateLimitCooldownMinutes ?? 3));
+        // A scan keeps the search moving, so a blocked page ends the page reads of that batch. The
+        // background polish has no user waiting on it and pauses instead: LinkedIn answers 429 for
+        // a whole IP window and clears by itself, so waiting it out is what fills the rest.
+        var maxRetries = patient ? 0 : Math.Max(0, crawlerOptions?.Value.RateLimitRetryCount ?? 0);
+        var stepStarted = time.GetUtcNow();
+        var updated = 0;
+        var read = 0;
+        var stopped = "";
+        // Several listing pages are read side by side: LinkedIn serves the guest posting fragment
+        // through the automation browser once its plain endpoint blocks this app, which is what the
+        // background polish reads four at a time. The slot gate below keeps the number of reads per
+        // minute the same as the single-read order, so the batch is faster without pushing the
+        // board harder, and one block still ends the page reads of the batch instead of the run.
+        var readers = Math.Clamp(crawlerOptions?.Value.BatchParallelism ?? 1, 1, MaxLinkedInPageReaders);
+        var skipped = new ConcurrentBag<Listing>();
+        var blocked = new ConcurrentBag<LinkedInPageResult>();
+        var requests = 0;
+        var outOfTime = 0;
+        var blockedNow = 0;
+        var slotLock = new Lock();
+        var nextSlot = walk.LinkedInPageLastCall.UtcTicks;
+        var lastRead = walk.LinkedInPageLastCall;
+        var pacedTicks = TimeSpan.FromMilliseconds(CrawlerOptions.Paced((int)(delay.TotalMilliseconds / readers))).Ticks;
+        var results = Channel.CreateUnbounded<(Listing Listing, LinkedInPageResult Result)>(
+            new UnboundedChannelOptions { SingleReader = true });
+        var readerTask = Task.Run(async () =>
+        {
+            try
             {
-                if (lastCall != DateTimeOffset.MinValue)
-                {
-                    var wait = delay - (time.GetUtcNow() - lastCall);
-                    if (wait > TimeSpan.Zero) await Task.Delay(wait, cancellationToken);
-                }
-                lastCall = time.GetUtcNow();
-                result = await linkedInPages.FetchAsync(jobId, cancellationToken);
-                run.RequestsCount++;
-                if (result.Status != LinkedInPageStatus.RateLimited) break;
-                if (attempt >= maxRetries) break;
-                await UpdateStageAsync(
-                    db,
-                    run,
-                    $"Waiting for linkedin to slow down before reading more listing pages (attempt {attempt + 2})",
-                    cancellationToken);
-                if (retryDelay > TimeSpan.Zero)
-                    await Task.Delay(TimeSpan.FromTicks(retryDelay.Ticks * (attempt + 1)), cancellationToken);
+                await Parallel.ForEachAsync(
+                    candidates,
+                    new ParallelOptions { MaxDegreeOfParallelism = readers, CancellationToken = cancellationToken },
+                    async (listing, token) =>
+                    {
+                        var jobId = LinkedInJobPageClient.JobIdFrom(listing);
+                        if (jobId is null) return;
+                        if (Volatile.Read(ref blockedNow) != 0)
+                        {
+                            skipped.Add(listing);
+                            return;
+                        }
+                        if (budget.OutOfTime)
+                        {
+                            Interlocked.Exchange(ref outOfTime, 1);
+                            skipped.Add(listing);
+                            return;
+                        }
+                        // The next free read slot: every read waits a random share longer than the
+                        // minimum, so the reads do not land on an exact cadence the board blocks as
+                        // a bot.
+                        TimeSpan wait;
+                        lock (slotLock)
+                        {
+                            var now = time.GetUtcNow().UtcTicks;
+                            var slot = Math.Max(now, nextSlot);
+                            nextSlot = slot + pacedTicks;
+                            wait = TimeSpan.FromTicks(slot - now);
+                        }
+                        if (wait > TimeSpan.Zero) await Task.Delay(wait, token);
+                        LinkedInPageResult result = new(LinkedInPageStatus.Failed, null);
+                        var attempts = 0;
+                        for (var attempt = 0; attempt <= maxRetries; attempt++)
+                        {
+                            if (!budget.TryUse()) break;
+                            if (attempt > 0)
+                            {
+                                // LinkedIn's 429 clears in about a minute: pause only when the
+                                // allowance still allows another read afterwards, otherwise the
+                                // rest is read with the next batch.
+                                var pause = TimeSpan.FromTicks(retryDelay.Ticks * attempt);
+                                if (pause > TimeSpan.Zero) await Task.Delay(pause, token);
+                            }
+                            lock (slotLock)
+                            {
+                                var at = time.GetUtcNow();
+                                if (at > lastRead) lastRead = at;
+                            }
+                            result = await linkedInPages.FetchAsync(jobId, token);
+                            Interlocked.Increment(ref requests);
+                            attempts++;
+                            if (result.Status != LinkedInPageStatus.RateLimited) break;
+                            if (attempt >= maxRetries) break;
+                            if (budget.OutOfTime || budget.Used >= budget.Limit) break;
+                        }
+                        if (attempts == 0)
+                        {
+                            skipped.Add(listing);
+                            return;
+                        }
+                        if (result.Status == LinkedInPageStatus.RateLimited)
+                        {
+                            blocked.Add(result);
+                            Interlocked.Exchange(ref blockedNow, 1);
+                        }
+                        await results.Writer.WriteAsync((listing, result), token);
+                    });
             }
+            finally
+            {
+                results.Writer.TryComplete();
+            }
+        }, cancellationToken);
+
+        // The change tracker is not thread-safe, so the page details are written here, one listing
+        // after the other, as the reads arrive: the desk fills while the batch is still reading.
+        await foreach (var (listing, result) in results.Reader.ReadAllAsync(cancellationToken))
+        {
             read++;
+            var stage = $"Reading LinkedIn listing pages ({read} of {candidates.Count})";
+            if (readers > 1) stage += $" — {readers} at a time";
+            await ReportStageAsync(db, run, stage, cancellationToken);
             if (result.Status == LinkedInPageStatus.Ok && result.Data is not null)
             {
-                LinkedInPageMapping.Apply(listing, result.Data, options.FetchDescriptions);
+                walk.LinkedInRateLimits = 0;
+                LinkedInPageMapping.Apply(listing, result.Data, includeDescription: true);
                 updated++;
                 if (!string.IsNullOrWhiteSpace(result.Data.CompanyLogo) && companyLogos is not null)
                 {
                     // The same employer posted other jobs (here or on other boards): give them
                     // the logo too and remember it for later scans.
                     await companyLogos.RememberAsync(
-                        db, listing.Company, result.Data.CompanyLogo, "linkedin-job", existing, cancellationToken);
+                        db, listing.Company, result.Data.CompanyLogo, "linkedin-job", batch, cancellationToken);
                 }
                 continue;
             }
-            if (result.Status == LinkedInPageStatus.RateLimited)
-            {
-                // Remember the block so the next scan's search does not walk into it either.
-                MarkRateLimited("linkedin");
-                stopped = $"LinkedIn stopped answering listing pages ({result.Error}); {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read on the next scan.";
-                break;
-            }
             if (result.Status == LinkedInPageStatus.Failed)
-                logger.LogDebug("LinkedIn page read failed for {JobId}: {Error}", jobId, result.Error);
+                logger.LogDebug(
+                    "LinkedIn page read failed for {JobId}: {Error}",
+                    LinkedInJobPageClient.JobIdFrom(listing),
+                    result.Error);
         }
+        try
+        {
+            await readerTask;
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            logger.LogDebug(error, "A LinkedIn page read ended early");
+        }
+        if (run is not null) run.RequestsCount += Volatile.Read(ref requests);
+        if (lastRead > walk.LinkedInPageLastCall) walk.LinkedInPageLastCall = lastRead;
+        if (Volatile.Read(ref outOfTime) != 0 && !budget.Reported)
+        {
+            budget.Reported = true;
+            AddIssue(issues, new ScanIssue(
+                "info",
+                "linkedin",
+                null,
+                $"Stopped reading LinkedIn pages after {budget.Window.TotalSeconds:0} s; {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read with the next batch."));
+        }
+        if (!blocked.IsEmpty)
+        {
+            // Remember the block so the next scan's search does not walk into it either. The
+            // listing pages wait for the cooldown and then continue with the next batch; a board
+            // that keeps blocking leaves page reads alone for the rest of the run.
+            MarkRateLimited("linkedin");
+            if (++walk.LinkedInRateLimits >= MaxLinkedInPageBlocks) walk.LinkedInPagesStopped = true;
+            var blockError = blocked.First().Error;
+            stopped = walk.LinkedInPagesStopped
+                ? $"LinkedIn stopped answering listing pages ({blockError}); {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read on the next scan."
+                : $"LinkedIn stopped answering listing pages ({blockError}); {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read after the cooldown.";
+        }
+        walk.LinkedInPending.AddRange(skipped);
         if (stopped.Length > 0) AddIssue(issues, new ScanIssue("info", "linkedin", null, stopped));
         logger.LogInformation(
             "Scan {RunId} read {Read} LinkedIn job pages ({Updated} updated) in {Elapsed:0.#} s",
-            run.Id, read, updated, (time.GetUtcNow() - stepStarted).TotalSeconds);
+            run?.Id, read, updated, (time.GetUtcNow() - stepStarted).TotalSeconds);
+    }
+
+    /// <summary>
+    /// Reads the LinkedIn job pages of the background polish. LinkedIn's plain endpoint blocks
+    /// this app after a few reads, so the pages come through the automation browser, which it
+    /// answers every time; several pages are read at once so a whole workspace is finished in
+    /// minutes instead of hours. The gap between reads, the page allowance and the block handling
+    /// are the same as the search's sequential read.
+    /// </summary>
+    private async Task EnrichLinkedInPatientAsync(
+        AgentJobDb db,
+        List<Listing> candidates,
+        SourceOptions options,
+        List<ScanIssue> issues,
+        BatchEnrichment walk,
+        LookupBudget budget,
+        CancellationToken cancellationToken)
+    {
+        if (linkedInPages is null) return;
+        var cooldown = TimeSpan.FromMinutes(Math.Max(0, crawlerOptions?.Value.RateLimitCooldownMinutes ?? 3));
+        var stepStarted = time.GetUtcNow();
+        var pending = candidates.Where(listing => LinkedInJobPageClient.JobIdFrom(listing) is not null).ToList();
+        var updated = 0;
+        var sinceSave = 0;
+        var readTotal = 0;
+        var blockedTotal = 0;
+        for (var round = 0; round < PatientPageRounds && pending.Count > 0; round++)
+        {
+            if (round > 0 && cooldown > TimeSpan.Zero)
+            {
+                // The listings LinkedIn blocked in the previous round are asked again after the
+                // cooldown: the address clears on its own and the polish has nobody waiting on it.
+                if (budget.OutOfTime || budget.Used >= budget.Limit) break;
+                logger.LogInformation(
+                    "LinkedIn blocked {Count} listing page read(s); asking them again in {Seconds:0} s",
+                    pending.Count, cooldown.TotalSeconds);
+                await Task.Delay(cooldown, cancellationToken);
+                ClearBoardWaitIssues(issues, "linkedin");
+            }
+            var blockedNow = new ConcurrentBag<Listing>();
+            var results = Channel.CreateUnbounded<(Listing Listing, LinkedInPageResult Result)>(
+                new UnboundedChannelOptions { SingleReader = true });
+            var readers = Task.Run(async () =>
+            {
+                try
+                {
+                    await Parallel.ForEachAsync(
+                        pending,
+                        new ParallelOptions
+                        {
+                            MaxDegreeOfParallelism = PatientPageParallelism,
+                            CancellationToken = cancellationToken,
+                        },
+                        async (listing, token) =>
+                        {
+                            var jobId = LinkedInJobPageClient.JobIdFrom(listing);
+                            if (jobId is null || budget.OutOfTime || !budget.TryUse()) return;
+                            var result = await linkedInPages.FetchAsync(jobId, token);
+                            await results.Writer.WriteAsync((listing, result), token);
+                        });
+                }
+                finally
+                {
+                    results.Writer.TryComplete();
+                }
+            }, cancellationToken);
+
+            // The change tracker is not thread-safe, so the page details are written here, one
+            // listing after the other, and saved as they arrive: the desk fills while the pages
+            // are still being read.
+            await foreach (var (listing, result) in results.Reader.ReadAllAsync(cancellationToken))
+            {
+                readTotal++;
+                if (result.Status == LinkedInPageStatus.Ok && result.Data is not null)
+                {
+                    LinkedInPageMapping.Apply(listing, result.Data, includeDescription: true);
+                    updated++;
+                    if (!string.IsNullOrWhiteSpace(result.Data.CompanyLogo) && companyLogos is not null)
+                    {
+                        // The same employer posted other jobs (here or on other boards): give them
+                        // the logo too and remember it for later scans.
+                        await companyLogos.RememberAsync(
+                            db, listing.Company, result.Data.CompanyLogo, "linkedin-job", candidates, cancellationToken);
+                    }
+                    if (++sinceSave < PatientSaveEvery) continue;
+                    sinceSave = 0;
+                    await db.SaveChangesAsync(cancellationToken);
+                    continue;
+                }
+                if (result.Status == LinkedInPageStatus.RateLimited)
+                {
+                    blockedTotal++;
+                    blockedNow.Add(listing);
+                    MarkRateLimited("linkedin");
+                    continue;
+                }
+                logger.LogDebug(
+                    "LinkedIn page read for {JobId} gave nothing: {Error}",
+                    LinkedInJobPageClient.JobIdFrom(listing),
+                    result.Error);
+            }
+            await db.SaveChangesAsync(cancellationToken);
+            try
+            {
+                await readers;
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                logger.LogDebug(error, "A background LinkedIn page read ended early");
+            }
+            pending = [.. blockedNow];
+        }
+        if (pending.Count > 0) walk.LinkedInPending.AddRange(pending);
+        var read = readTotal;
+        var blocked = blockedTotal;
+        if (blocked > 0)
+        {
+            AddIssue(issues, new ScanIssue(
+                "info",
+                "linkedin",
+                null,
+                $"LinkedIn blocked {blocked} of {read} listing page reads ({cooldown.TotalMinutes:0} min cooldown); {updated} listing{(updated == 1 ? "" : "s")} updated."));
+        }
+        logger.LogInformation(
+            "Read {Read} LinkedIn job pages in the background ({Updated} updated, {Blocked} blocked) in {Elapsed:0.#} s",
+            read, updated, blocked, (time.GetUtcNow() - stepStarted).TotalSeconds);
     }
 
     private async Task FinishFailedAsync(
@@ -1148,6 +2444,224 @@ public sealed class ScanService(
     {
         run.Stage = stage;
         await db.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Finishes the listings a scan left behind when it did not reach its end (stopped, failed or
+    /// interrupted): the same enrichment and scoring a finished batch gets, so the desk shows
+    /// logos, full descriptions and match scores without a new scan. Stops as soon as the user
+    /// starts a scan, because a scan replaces the feed anyway.
+    /// </summary>
+    public async Task PolishWorkspaceAsync(Guid workspaceId, CancellationToken cancellationToken = default)
+    {
+        if (IsActive(workspaceId)) return;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (!_polishing.TryAdd(workspaceId, cancel)) return;
+        try
+        {
+            await using var db = await dbFactory.CreateDbContextAsync(cancel.Token);
+            var workspace = await db.Workspaces.FindAsync([workspaceId], cancel.Token);
+            if (workspace is null) return;
+            var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
+            var options = WorkspaceJson.ReadSourceOptions(workspace.SourceOptionsJson);
+            var listings = await db.Listings.Where(listing => listing.WorkspaceId == workspaceId).ToListAsync(cancel.Token);
+            if (listings.Count == 0) return;
+            var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
+            var keywords = SearchQueryPlanner.IntentKeywords(workspace.Goal, options.Terms, profile.Roles, options.Description);
+            var context = new ScoreContext(ResumeText: WorkspaceResume.ForAi(workspace), Keywords: keywords);
+            var writeCoverLetters = (settings is null ? null : await settings.GetAsync(cancel.Token))?.AutoCoverLetter ?? true;
+            var issues = new List<ScanIssue>();
+            var enrichment = CreateEnrichment();
+            void ScoreListing(Listing listing)
+            {
+                var result = scorer.Score(ListingMapping.ToText(listing), profile, today, context);
+                ListingMapping.StoreScore(listing, result);
+                if (!writeCoverLetters || !string.IsNullOrWhiteSpace(listing.CoverLetter)) return;
+                listing.CoverLetter = CoverLetterGenerator.Generate(
+                    listing, workspace, profile, WorkspaceResume.ForAi(workspace), today);
+                listing.CoverLetterUpdatedAt = time.GetUtcNow();
+            }
+            // Every card gets its score before any page is read: the desk sorts by it, and the
+            // listings that rank at the top are then the ones read first.
+            foreach (var listing in listings.Where(listing => !IsScored(listing))) ScoreListing(listing);
+            await db.SaveChangesAsync(cancel.Token);
+            // The best matches come first: LinkedIn limits its listing pages per IP, so the cards
+            // the desk shows at the top are the ones that get their picture and full text first.
+            var unfinished = listings.Where(NeedsPolish).OrderByDescending(listing => listing.Score).ToList();
+            logger.LogInformation(
+                "Finishing {Count} listing(s) an earlier scan left behind in workspace {WorkspaceId}",
+                unfinished.Count, workspaceId);
+            foreach (var chunk in unfinished.Chunk(Math.Max(1, CrawlerOptions.DefaultBatchSize / 2)))
+            {
+                if (IsActive(workspaceId) || cancel.IsCancellationRequested) return;
+                await EnrichBatchAsync(db, null, chunk, listings, options, issues, enrichment, cancel.Token, patient: true);
+                // The page read may have replaced the preview text with the posting's own
+                // description, so the score is taken again from what the desk now shows.
+                foreach (var listing in chunk) ScoreListing(listing);
+                await db.SaveChangesAsync(cancel.Token);
+            }
+            // Apply links last: the logos and descriptions above are what tell the employer's
+            // website apart from a portal, and the budget keeps one pass short.
+            if (applyUrls is not null && !IsActive(workspaceId) && !cancel.IsCancellationRequested)
+            {
+                var pendingLinks = listings.Where(listing => ApplyUrlResolver.NeedsLookup(listing))
+                    .OrderByDescending(listing => listing.Score)
+                    .ToList();
+                if (pendingLinks.Count > 0)
+                {
+                    await applyUrls.FillAsync(pendingLinks, enrichment.ApplyPages, cancel.Token);
+                    await db.SaveChangesAsync(cancel.Token);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // A scan took over the workspace; it rebuilds the feed from scratch.
+        }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "Could not finish the listings of workspace {WorkspaceId}", workspaceId);
+        }
+        finally
+        {
+            _polishing.TryRemove(new KeyValuePair<Guid, CancellationTokenSource>(workspaceId, cancel));
+        }
+    }
+
+    private static bool IsScored(Listing listing) =>
+        !string.IsNullOrWhiteSpace(listing.ScoreJson) && listing.ScoreJson != "[]";
+
+    private static bool NeedsPolish(Listing listing) =>
+        !IsScored(listing) ||
+        string.IsNullOrWhiteSpace(listing.CompanyLogo) ||
+        !LinkedInPageMapping.LooksStructured(listing.Description);
+
+    /// <summary>
+    /// Scores the listings of the scan that have no score yet without any network access, so a
+    /// scan that stopped mid-batch does not save raw previews behind. Enrichment runs in the
+    /// background once the app is running again.
+    /// </summary>
+    private async Task ScorePendingListingsAsync(AgentJobDb db, Workspace workspace, ScanRun run)
+    {
+        var pending = db.ChangeTracker.Entries<Listing>()
+            .Where(entry => entry.State is EntityState.Added or EntityState.Modified)
+            .Select(entry => entry.Entity)
+            .Where(listing => listing.WorkspaceId == run.WorkspaceId && !IsScored(listing))
+            .ToList();
+        if (pending.Count == 0) return;
+        var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
+        var options = WorkspaceJson.ReadSourceOptions(workspace.SourceOptionsJson);
+        var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
+        var keywords = SearchQueryPlanner.IntentKeywords(workspace.Goal, options.Terms, profile.Roles, options.Description);
+        var context = new ScoreContext(ResumeText: WorkspaceResume.ForAi(workspace), Keywords: keywords);
+        var writeCoverLetters = (settings is null ? null : await settings.GetAsync(CancellationToken.None))?.AutoCoverLetter ?? true;
+        foreach (var listing in pending)
+        {
+            var result = scorer.Score(ListingMapping.ToText(listing), profile, today, context);
+            ListingMapping.StoreScore(listing, result);
+            if (writeCoverLetters && string.IsNullOrWhiteSpace(listing.CoverLetter))
+            {
+                listing.CoverLetter = CoverLetterGenerator.Generate(
+                    listing, workspace, profile, WorkspaceResume.ForAi(workspace), today);
+                listing.CoverLetterUpdatedAt = time.GetUtcNow();
+            }
+        }
+    }
+
+    /// <summary>
+    /// LinkedIn job page reads that may be answered with HTTP 429 before the rest of the run is
+    /// left alone: each block waits out the cooldown first, so a board that is really done being
+    /// asked must not hold the scan in a pause loop.
+    /// </summary>
+    private const int MaxLinkedInPageBlocks = 3;
+
+    /// <summary>
+    /// How many LinkedIn job pages the background polish reads at the same time, and how many
+    /// finished listings it writes before the change tracker is flushed. The reads go through the
+    /// automation browser, which LinkedIn answers while its plain endpoint is blocked.
+    /// </summary>
+    /// <summary>Seconds one batch of a live scan may spend on finding the employer posting page.</summary>
+    private const int ScanApplySeconds = 20;
+
+    /// <summary>Requests one batch of a live scan may spend on finding the employer posting page.</summary>
+    private const int ScanApplyRequests = 40;
+
+    /// <summary>Listing pages one batch may read at the same time.</summary>
+    private const int MaxLinkedInPageReaders = 6;
+
+    private const int PatientPageParallelism = 4;
+    private const int PatientSaveEvery = 5;
+
+    /// <summary>How many times the polish asks again for the listings LinkedIn blocked.</summary>
+    private const int PatientPageRounds = 4;
+
+    /// <summary>
+    /// Enrichment limits and pacing of one scan: the per-scan lookup allowances are shared by
+    /// every batch step, and the LinkedIn page pacing remembers the last page read across batches
+    /// so the gap between two reads never collapses at a batch boundary.
+    /// </summary>
+    private sealed class BatchEnrichment
+    {
+        public required LookupBudget CompanyPages { get; init; }
+        public required LookupBudget WebsiteLogos { get; init; }
+        public required LookupBudget DescriptionPages { get; init; }
+        public required LookupBudget ApplyPages { get; init; }
+        public DateTimeOffset LinkedInPageLastCall { get; set; } = DateTimeOffset.MinValue;
+        public int LinkedInRateLimits { get; set; }
+        public bool LinkedInPagesStopped { get; set; }
+        public List<Listing> LinkedInPending { get; } = [];
+    }
+
+    private BatchEnrichment CreateEnrichment() => new()
+    {
+        CompanyPages = new LookupBudget(
+            Math.Max(0, crawlerOptions?.Value.LinkedInLogoRequestsPerRun ?? 60),
+            TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.LinkedInLogoBudgetSeconds ?? 45)),
+            time),
+        WebsiteLogos = new LookupBudget(
+            Math.Max(0, crawlerOptions?.Value.WebsiteLogoRequestsPerRun ?? 80),
+            TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.WebsiteLogoBudgetSeconds ?? 45)),
+            time),
+        DescriptionPages = new LookupBudget(
+            Math.Max(0, crawlerOptions?.Value.DescriptionPageRequestsPerRun ?? 120),
+            TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.DescriptionPageBudgetSeconds ?? 45)),
+            time),
+        ApplyPages = new LookupBudget(
+            Math.Max(0, crawlerOptions?.Value.ApplyPageRequestsPerRun ?? 90),
+            TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.ApplyPageBudgetSeconds ?? 60)),
+            time),
+    };
+
+    /// <summary>
+    /// Scoring state of one scan: every batch is scored as soon as it is enriched, so the
+    /// counters and per-term numbers are collected across the batch steps and read when the scan
+    /// ends.
+    /// </summary>
+    private sealed class ScoreRun(
+        AgentJobDb db,
+        Workspace workspace,
+        SearchProfile profile,
+        ScoreContext context,
+        DateOnly today,
+        bool writeCoverLetters,
+        List<string> matchKeywords)
+    {
+        public AgentJobDb Db { get; } = db;
+        public Workspace Workspace { get; } = workspace;
+        public SearchProfile Profile { get; } = profile;
+        public ScoreContext Context { get; } = context;
+        public DateOnly Today { get; } = today;
+        public bool WriteCoverLetters { get; } = writeCoverLetters;
+        public List<string> MatchKeywords { get; } = matchKeywords;
+        public HashSet<Listing> NewSet { get; } = new(ReferenceEqualityComparer.Instance);
+        public Dictionary<Listing, string> TermByListing { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<Listing> StrongNewListings { get; } = [];
+        public Dictionary<string, int> StrongByTerm { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> ScoredByTerm { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> ScoreSumByTerm { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public int BelowSaveScore { get; set; }
+        public int NotMatching { get; set; }
+        public int Scored { get; set; }
     }
 
     private sealed record NewListing(Listing Listing, string Term, string SearchId);

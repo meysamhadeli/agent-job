@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Features.Cv;
 using AgentJob.Api.Features.Profiles;
@@ -6,7 +7,7 @@ using AgentJob.Api.Features.Scoring;
 namespace AgentJob.Api.Features.Scans;
 
 /// <summary>
-/// The keywords the user typed and the JobSpy search terms derived from them.
+/// The keywords the user typed and the board search terms derived from them.
 /// Primary terms are the keywords themselves; expansions add combined, local-language and
 /// CV-skill queries so one keyword list finds postings that word the job differently.
 /// </summary>
@@ -19,7 +20,7 @@ public sealed record SearchPlan(
     public IReadOnlyList<string> Queries => SearchQueryPlanner.Compose(Primary, [], Expansions, SourceOptions.MaxTerms);
 }
 
-/// <summary>Turns the user's keywords (for example "C#, .NET, AI engineering" in Germany) into JobSpy search terms.</summary>
+/// <summary>Turns the user's keywords (for example "C#, .NET, AI engineering" in Germany) into board search terms.</summary>
 public static partial class SearchQueryPlanner
 {
     private static readonly char[] ListSeparators = [',', ';', '|', '/', '\n', '\r'];
@@ -48,6 +49,27 @@ public static partial class SearchQueryPlanner
         "csharp", "dotnet", "aspnetcore", "aspnet", "net", "backend", "fullstack",
     };
 
+    private static readonly HashSet<string> SeniorityWords = new(StringComparer.Ordinal)
+    {
+        "senior", "sr", "junior", "jr", "lead", "principal", "staff", "head", "mid", "middle",
+        "intern", "internship", "trainee", "werkstudent", "praktikant", "experienced", "erfahren",
+        "erfahrene", "erfahrener", "jung", "neue", "neuer",
+    };
+
+    private static readonly HashSet<string> DescriptionStopWords = new(StringComparer.Ordinal)
+    {
+        "a", "an", "the", "and", "or", "with", "without", "in", "for", "of", "to", "at", "on",
+        "as", "by", "from", "that", "this", "these", "those", "which", "who", "is", "are", "be",
+        "i", "im", "my", "me", "we", "our", "want", "wants", "looking", "look", "seek", "seeking",
+        "search", "searching", "find", "finding", "role", "roles", "job", "jobs", "position", "work",
+        "working", "stelle", "als", "und", "oder", "mit", "ohne", "ich", "suche", "mein", "meine",
+        "eine", "einen", "einem", "der", "die", "das", "fuer", "für", "im", "in", "am", "bei",
+        "remote", "hybrid", "onsite", "office", "homeoffice", "fulltime", "full-time", "parttime",
+        "part-time", "company", "companies", "team", "teams", "level", "using", "use", "build", "building",
+    };
+
+    private static readonly char[] DescriptionSeparators = [',', ';', ':', '!', '?', '(', ')', '[', ']', '{', '}', '"', '“', '”', '/', '\\', '\n', '\r', '·', '•'];
+
     private static readonly string[] GermanLocationHints =
     [
         "germany", "deutschland", "berlin", "munich", "münchen", "hamburg", "cologne", "köln", "frankfurt",
@@ -64,6 +86,25 @@ public static partial class SearchQueryPlanner
                 ? roles
                 : string.IsNullOrWhiteSpace(goal) ? [] : [goal!];
         return SplitKeywords(source).Take(SourceOptions.MaxTerms).ToList();
+    }
+
+    /// <summary>
+    /// The intent behind a search: the typed search keywords merged with the keywords the
+    /// "describe the job you want" text yields, so filling both boxes counts both. Profile roles
+    /// and the workspace goal are the fallback when neither box is filled. The scan plan and the
+    /// score engine both read this list, so the feed ranks by the same intent that was searched.
+    /// </summary>
+    public static List<string> IntentKeywords(
+        string? goal,
+        IReadOnlyList<string> terms,
+        IReadOnlyList<string> roles,
+        string? description = null)
+    {
+        var explicitTerms = SplitKeywords(terms);
+        var descriptionKeywords = KeywordsFromDescription(description);
+        return explicitTerms.Count > 0 || descriptionKeywords.Count > 0
+            ? MergeKeywords(explicitTerms, descriptionKeywords)
+            : ResolveKeywords(goal, [], roles);
     }
 
     /// <summary>Splits comma/semicolon/slash separated input into single clean keywords.</summary>
@@ -85,6 +126,104 @@ public static partial class SearchQueryPlanner
         return result;
     }
 
+    /// <summary>
+    /// Keywords pulled out of a free-text "describe the job you want" paragraph: role phrases such as
+    /// "Backend Developer" plus the skill names it mentions. Deterministic fallback for the AI planner.
+    /// </summary>
+    public static List<string> KeywordsFromDescription(string? description)
+    {
+        if (string.IsNullOrWhiteSpace(description)) return [];
+        var cleaned = WhitespaceRegex().Replace(description, " ").Trim();
+        if (cleaned.Length == 0) return [];
+
+        var rolePhrases = new List<string>();
+        var words = DescriptionWords(cleaned);
+        for (var i = 0; i < words.Count; i++)
+        {
+            var normalized = ScoreEngine.NormalizeText(words[i]).Trim();
+            if (!RoleWords.Contains(normalized)) continue;
+            var phrase = new List<string>();
+            for (var back = i - 1; back >= 0 && phrase.Count < 2; back--)
+            {
+                var token = words[back];
+                var tokenNormalized = ScoreEngine.NormalizeText(token).Trim();
+                if (tokenNormalized.Length < 2) break;
+                if (DescriptionStopWords.Contains(tokenNormalized) || SeniorityWords.Contains(tokenNormalized)) break;
+                phrase.Insert(0, token);
+            }
+            phrase.Add(words[i]);
+            var joined = string.Join(' ', phrase).Trim();
+            if (joined.Length >= 4 && joined.Length <= 60) Add(rolePhrases, joined);
+        }
+
+        var result = new List<string>();
+        foreach (var phrase in rolePhrases) Add(result, phrase);
+        foreach (var skill in CvTextExtractor.SuggestSkills(cleaned))
+            if (skill.Length >= 2 && skill.Length <= 40) Add(result, skill);
+        return result.Take(SourceOptions.MaxTerms).ToList();
+    }
+
+    private static readonly HashSet<string> ExcludeStopWords = new(StringComparer.Ordinal)
+    {
+        "no", "not", "without", "avoid", "avoiding", "exclude", "excluding", "never", "dont", "don't",
+        "do", "does", "nor", "neither", "kein", "keine", "keinen", "keiner", "nicht", "ohne", "vermeiden",
+        "ausser", "außer", "want", "wants", "looking", "look", "seek", "seeking", "roles", "role", "jobs",
+        "job", "positions", "position", "stellen", "stelle", "companies", "company", "firmen", "firma",
+        "only", "any", "all", "and", "or", "the", "a", "an", "for", "of", "in", "to", "at", "on",
+        "with", "from", "is", "are", "be", "as", "by", "that", "this", "those", "these", "it", "them",
+        "und", "oder", "mit", "der", "die", "das", "den", "dem", "im", "am", "bei", "fuer", "für",
+        "remote", "hybrid", "onsite", "on-site", "office", "fulltime", "full-time", "parttime", "part-time",
+        "project", "projects", "projekt", "projekte", "projekten", "area", "areas", "bereich", "bereiche",
+        "field", "fields", "topic", "topics", "themen", "stuff", "things", "kind", "type", "types",
+    };
+
+    private static readonly string[] ExcludePhraseSeparators = [",", ";", "\n", "\r", "·", "•", "|"];
+
+    /// <summary>
+    /// Keywords pulled out of a free-text "describe what you don't want" paragraph: named skills
+    /// plus the short phrases between commas and conjunctions, with the leading negation words
+    /// stripped. Deterministic fallback for the AI planner and used whenever the listing is scored.
+    /// </summary>
+    public static List<string> ExcludeKeywordsFromDescription(string? description)
+    {
+        if (string.IsNullOrWhiteSpace(description)) return [];
+        var cleaned = WhitespaceRegex().Replace(description, " ").Trim();
+        if (cleaned.Length == 0) return [];
+        var result = new List<string>();
+        foreach (var skill in CvTextExtractor.SuggestSkills(cleaned))
+            Add(result, skill);
+        var split = ConjunctionRegex().Replace(cleaned, ",");
+        foreach (var raw in split.Split(ExcludePhraseSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var words = WhitespaceRegex().Replace(raw, " ").Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                .Select(word => word.Trim(',', ';', '.', '!', '?', ':', '"', '\'').Trim())
+                .Where(word => word.Length > 0)
+                .ToList();
+            while (words.Count > 0 && ExcludeStopWords.Contains(words[0].ToLowerInvariant())) words.RemoveAt(0);
+            while (words.Count > 0 && ExcludeStopWords.Contains(words[^1].ToLowerInvariant())) words.RemoveAt(words.Count - 1);
+            if (words.Count == 0 || words.Count > 4) continue;
+            var phrase = string.Join(' ', words);
+            if (phrase.Length >= 2 && phrase.Length <= 60) Add(result, phrase);
+        }
+        return result.Where(item => item.Length >= 2).Take(SourceOptions.MaxTerms).ToList();
+    }
+
+    private static List<string> DescriptionWords(string description)
+    {
+        var builder = new StringBuilder(description);
+        foreach (var ch in DescriptionSeparators) builder.Replace(ch, ' ');
+        var words = new List<string>();
+        foreach (var raw in builder.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            // Keep "C#", "C++" and ".NET" intact; strip surrounding punctuation only.
+            var token = raw.TrimEnd('.', '-', '_', '\'', '’', '`', '´', '–', '—').TrimStart('-', '_', '\'', '’', '`', '´');
+            if (token.Length == 0) continue;
+            if (!token.Any(char.IsLetter)) continue;
+            words.Add(token);
+        }
+        return words;
+    }
+
     /// <summary>Builds the search plan from the keywords, the target country/language and the CV.</summary>
     public static SearchPlan Build(
         string? goal,
@@ -92,9 +231,11 @@ public static partial class SearchQueryPlanner
         IReadOnlyList<string> roles,
         string? location,
         string? country,
-        string? resumeText = null)
+        string? resumeText = null,
+        string? description = null)
     {
-        var keywords = ResolveKeywords(goal, terms, roles);
+        // Explicit keywords win; a free-text description adds its own keywords; roles and the goal are the fallback.
+        var keywords = IntentKeywords(goal, terms, roles, description);
         if (keywords.Count == 0) return new SearchPlan(keywords, keywords, []);
 
         var german = IsGermanTarget(location, country);
@@ -205,6 +346,19 @@ public static partial class SearchQueryPlanner
         return string.Join(' ', swapped);
     }
 
+    private static List<string> MergeKeywords(IReadOnlyList<string> first, IReadOnlyList<string> second)
+    {
+        var result = new List<string>();
+        foreach (var keyword in first.Concat(second))
+        {
+            if (string.IsNullOrWhiteSpace(keyword)) continue;
+            if (result.Contains(keyword, StringComparer.OrdinalIgnoreCase)) continue;
+            result.Add(keyword);
+            if (result.Count >= SourceOptions.MaxTerms) break;
+        }
+        return result;
+    }
+
     private static void Add(List<string> list, string value)
     {
         var cleaned = WhitespaceRegex().Replace(value.Trim(), " ");
@@ -215,4 +369,7 @@ public static partial class SearchQueryPlanner
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex WhitespaceRegex();
+
+    [GeneratedRegex(@"\s+(?:or|and|nor|oder|und|sowie)\s+", RegexOptions.IgnoreCase)]
+    private static partial Regex ConjunctionRegex();
 }

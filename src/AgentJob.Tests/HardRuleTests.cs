@@ -154,18 +154,28 @@ public class HardRuleTests
     }
 
     [Fact]
-    public void Only_jobspy_boards_are_allowed_and_linkedin_is_the_default()
+    public void Only_crawler_boards_are_allowed_and_indeed_and_linkedin_are_the_default()
     {
-        string[] jobSpyBoards = ["linkedin", "indeed", "glassdoor", "zip_recruiter", "bayt", "naukri", "bdjobs", "hellowork", "seek"];
-        Assert.Equal(jobSpyBoards.OrderBy(board => board), SourceOptions.BoardsAllowed.OrderBy(board => board));
+        string[] crawlerBoards = ["linkedin", "indeed", "xing", "bayt", "naukri", "bdjobs", "hellowork", "seek"];
+        Assert.Equal(crawlerBoards.OrderBy(board => board), SourceOptions.BoardsAllowed.OrderBy(board => board));
 
         var defaults = new SourceOptions().Normalized();
-        Assert.Equal(["linkedin"], defaults.Boards);
+        Assert.Equal(["linkedin", "indeed"], defaults.Boards);
+        Assert.Equal(1000, defaults.ResultsPerTerm);
+        // LinkedIn previews carry no logo or description: the default reads the maximum of pages.
+        Assert.Equal(100, defaults.MaxDetailsPerRun);
 
         var options = new SourceOptions { Boards = ["linkedin", "XING", "stepstone", "workable", "himalayas", "indeed"] }.Normalized();
-        Assert.Equal(["linkedin", "indeed"], options.Boards);
+        Assert.Equal(["linkedin", "xing", "indeed"], options.Boards);
 
-        var none = new SourceOptions { Boards = ["stepstone", "xing"] }.Normalized();
-        Assert.Equal(["linkedin"], none.Boards);
+        var none = new SourceOptions { Boards = ["stepstone", "workable"] }.Normalized();
+        Assert.Equal(["linkedin", "indeed"], none.Boards);
+    }
+
+    [Fact]
+    public void Full_descriptions_are_always_read_and_cannot_be_turned_off()
+    {
+        Assert.True(new SourceOptions().Normalized().FetchDescriptions);
+        Assert.True(new SourceOptions { FetchDescriptions = false }.Normalized().FetchDescriptions);
     }
 }

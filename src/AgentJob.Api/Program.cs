@@ -15,14 +15,21 @@ using AgentJob.Api.Features.Scoring;
 using AgentJob.Api.Features.Settings;
 using AgentJob.Api.Features.System;
 using AgentJob.Api.Features.Workspaces;
-using AgentJob.Api.JobSpy;
+using AgentJob.Api.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.Configure<JobSpyOptions>(builder.Configuration.GetSection(JobSpyOptions.SectionName));
+// Crawler limits are editable in the desk's settings dialog: the store starts on the appsettings.json
+// values and the CrawlerSettings row (applied just after the app is built) overrides them. Proxies
+// come from the general settings' Proxy tab, never from appsettings.
+var crawlerDefaults = new CrawlerOptions();
+builder.Configuration.GetSection(CrawlerOptions.SectionName).Bind(crawlerDefaults);
+builder.Services.AddSingleton(new CrawlerSettingsStore(crawlerDefaults));
+builder.Services.AddSingleton<IOptions<CrawlerOptions>>(services =>
+    new LiveCrawlerOptions(services.GetRequiredService<CrawlerSettingsStore>()));
 
 var configuredDatabasePath = builder.Configuration["Storage:DatabasePath"];
 string databasePath;
@@ -59,13 +66,22 @@ AtsSkills.Configure(databaseDirectory ?? builder.Environment.ContentRootPath);
 // Point the job-search skill library at App_Data/search-skills and seed its base skills.
 SearchSkills.Configure(databaseDirectory ?? builder.Environment.ContentRootPath);
 builder.Services.AddSingleton<ScoreEngine>();
-builder.Services.AddSingleton<JobSpyMcpClient>();
-builder.Services.AddSingleton<IJobSpySearchProvider>(services =>
-    new JobSpySearchProvider(
-        services.GetRequiredService<JobSpyMcpClient>(),
-        services.GetRequiredService<IOptions<JobSpyOptions>>()));
+builder.Services.AddSingleton<ProxyPool>();
+// Scans scrape LinkedIn, Indeed and Xing directly inside the API.
+builder.Services.AddSingleton<ICrawlerSearchProvider>(services =>
+    new DirectCrawlerSearchProvider(
+        services.GetRequiredService<IOptions<CrawlerOptions>>(),
+        services.GetRequiredService<ProxyPool>(),
+        services.GetRequiredService<ILogger<DirectCrawlerSearchProvider>>(),
+        services.GetRequiredService<TimeProvider>()));
+builder.Services.AddSingleton<HeadlessBrowser>();
+builder.Services.AddSingleton<LinkedInPageBrowser>();
 builder.Services.AddSingleton<LinkedInJobPageClient>();
+builder.Services.AddSingleton<CompanyWebsiteLogoClient>();
+builder.Services.AddSingleton<JobPostingPageClient>();
+builder.Services.AddSingleton<DescriptionHealService>();
 builder.Services.AddSingleton<CompanyLogoService>();
+builder.Services.AddSingleton<ApplyUrlResolver>();
 builder.Services.AddSingleton<LivenessService>();
 builder.Services.AddSingleton<SettingsService>();
 builder.Services.AddSingleton<TelegramNotifier>();
@@ -109,6 +125,11 @@ await using (var db = await app.Services.GetRequiredService<IDbContextFactory<Ag
         await db.SaveChangesAsync();
         app.Logger.LogInformation("Merged {Count} duplicate listing(s) in workspace {WorkspaceId}", merged.Count, workspaceId);
     }
+    // Crawler overrides and proxies saved in the settings dialog apply before the first scan.
+    var crawlerStore = app.Services.GetRequiredService<CrawlerSettingsStore>();
+    crawlerStore.Apply(await SettingsService.ReadCrawlerSettingsAsync(db));
+    var proxySettings = await SettingsService.ReadProxySettingsAsync(db);
+    crawlerStore.ApplyProxies(proxySettings.Enabled, proxySettings.Proxies);
 }
 await app.Services.GetRequiredService<ApplicationService>().RecoverInterruptedAsync();
 var browserAutomation = app.Services.GetRequiredService<BrowserAutomation>();

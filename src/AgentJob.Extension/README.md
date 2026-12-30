@@ -1,6 +1,6 @@
-# AgentJob Autofill (Chrome extension)
+# agent-job Autofill (Chrome extension)
 
-Fills job application forms in your own browser from your AgentJob candidate profile, on any ATS
+Fills job application forms in your own browser from your agent-job candidate profile, on any ATS
 (Workday, Greenhouse, Lever, Ashby, SmartRecruiters, SuccessFactors, ...).
 It is a rules-first implementation of the "JobNavigator" approach:
 
@@ -11,17 +11,17 @@ It is a rules-first implementation of the "JobNavigator" approach:
   icon. Clicking it drafts and fills that field from your candidate profile and CV; cover letter
   sections generate a full cover letter from your profile, CV and the job posting.
 - **Mark applied** / **Mark rejected** in the popup or in the on-page dock (✓ Applied / ✕ Rejected, bottom-right of application forms) sends the page URL to
-  `POST /api/autofill/applied`, so the listing moves to the Applied or Rejected stage in AgentJob.
+  `POST /api/autofill/applied`, so the listing moves to the Applied or Rejected stage in agent-job.
 - **AI is optional** and only drafts answers on demand — you review before submitting.
 - The extension **never submits**, never signs in, never creates accounts, never solves
   CAPTCHAs, and never touches password fields.
 
 ## Install (unpacked, developer mode)
 
-1. Start the AgentJob API (default `http://localhost:5229`).
+1. Start the agent-job API (default `http://localhost:5229`).
 2. Open `chrome://extensions` in Chrome and enable **Developer mode**.
 3. Click **Load unpacked** and select this folder (`src/AgentJob.Extension`).
-4. Pin **AgentJob Autofill** to the toolbar. Open the popup to set the API URL and preferences:
+4. Pin **agent-job Autofill** to the toolbar. Open the popup to set the API URL and preferences:
    - **Form fill button**: `auto` (fill when a form appears, default) or `off`.
    - **AI fill icons for fields and cover letters**: show ✦ icons on text boxes, textareas and cover letter fields.
 5. Open any job application page — the form fills automatically, including the resume PDF. Click a ✦ icon to AI-fill that field. After you submit the form yourself, open the popup and click **Mark applied** (or **Mark rejected** when skipping it) to move the tracked listing to that stage.
@@ -31,7 +31,7 @@ It is a rules-first implementation of the "JobNavigator" approach:
 | File | Purpose |
 | --- | --- |
 | `manifest.json` | MV3 manifest: content scripts on all pages, background worker, popup. |
-| `background.js` | Talks to the AgentJob API (`/api/autofill/config`, `/api/autofill/resume`, `/api/autofill/draft`, `/api/autofill/applied`) to avoid mixed-content blocks on https pages. |
+| `background.js` | Talks to the agent-job API (`/api/autofill/config`, `/api/autofill/resume`, `/api/autofill/draft`, `/api/autofill/applied`) to avoid mixed-content blocks on https pages. |
 | `lib/autofill_match.js` | Pure label/option matching (`matchFieldKey`, `matchOption`, normalization). |
 | `content_autofill_fill.js` | Field discovery, plan building, native value setting, resume upload, dropdowns/radios/checkboxes, date formatting, self-id decline, AI icons per field. |
 | `content_autofill.js` | AI draft overlay for free-text question fields (Insert / Regenerate / Copy). |

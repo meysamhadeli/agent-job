@@ -178,7 +178,7 @@ public sealed class ApplicationService(
         {
             var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
             var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
-            listing.CoverLetter = CoverLetterGenerator.Generate(listing, workspace, profile, workspace.CvText, today);
+            listing.CoverLetter = CoverLetterGenerator.Generate(listing, workspace, profile, WorkspaceResume.ForAi(workspace), today);
             listing.CoverLetterUpdatedAt = time.GetUtcNow();
         }
 
@@ -1212,7 +1212,7 @@ public sealed class ApplicationService(
             results = await assistant.MapFieldsAsync(
                 inputs,
                 state.Candidate,
-                state.Workspace.CvText ?? "",
+                state.Workspace.ResumeText ?? "",
                 state.CoverLetter ?? "",
                 state.Listing.Title,
                 state.Listing.Company ?? "",
@@ -1320,7 +1320,7 @@ public sealed class ApplicationService(
             results = await assistant.MapFieldsAsync(
                 inputs,
                 state.Candidate,
-                state.Workspace.CvText ?? "",
+                state.Workspace.ResumeText ?? "",
                 state.CoverLetter ?? "",
                 state.Listing.Title,
                 state.Listing.Company ?? "",
@@ -1523,7 +1523,7 @@ public sealed class ApplicationService(
             var drafts = await assistant.DraftAnswersAsync(
                 inputs,
                 state.Candidate,
-                state.Workspace.CvText ?? "",
+                state.Workspace.ResumeText ?? "",
                 state.Listing.Title,
                 state.Listing.Company ?? "",
                 state.Listing.Description ?? "",
@@ -2423,7 +2423,7 @@ public sealed class ApplicationService(
             {
                 var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
                 var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
-                listing.CoverLetter = CoverLetterGenerator.Generate(listing, workspace, profile, workspace.CvText, today);
+                listing.CoverLetter = CoverLetterGenerator.Generate(listing, workspace, profile, WorkspaceResume.ForAi(workspace), today);
                 listing.CoverLetterUpdatedAt = now;
             }
         }
@@ -2565,7 +2565,7 @@ public sealed class ApplicationService(
             {
                 var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
                 var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
-                text = CoverLetterGenerator.Generate(listing, workspace, profile, workspace.CvText, today);
+                text = CoverLetterGenerator.Generate(listing, workspace, profile, WorkspaceResume.ForAi(workspace), today);
             }
         }
         if (string.IsNullOrWhiteSpace(text)) return null;

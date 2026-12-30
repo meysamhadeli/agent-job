@@ -1,7 +1,20 @@
 import { useEffect, useState, type CSSProperties } from 'react';
-import { atsLabel, errorMessage, formatDateTime, formatPosted, formatSalary, scoreTier, sourceLabel } from '../format';
-import { ExternalIcon, RadarIcon, StarIcon } from '../icons';
+import {
+  applicantsLabel,
+  atsLabel,
+  errorMessage,
+  formatDateTime,
+  formatPosted,
+  formatSalary,
+  jobTypeLabel,
+  postedAgo,
+  scoreTier,
+  sourceLabel,
+  workplaceLabel,
+} from '../format';
+import { CheckIcon, ExternalIcon, RadarIcon, StarIcon } from '../icons';
 import type { ListingDetail } from '../types';
+import JobDescription from './JobDescription';
 import ListingAvatar from './ListingAvatar';
 
 interface Props {
@@ -45,8 +58,31 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
   const tier = scoreTier(listing.score, listing.excluded, minScore);
   const statusTag = STATUS_TAG[listing.status] ?? null;
   const salary = formatSalary(listing);
-  const primaryUrl = listing.directUrl || listing.jobUrl;
-  const workMode = listing.isRemote ? 'Remote' : listing.workFromHomeType || 'Not stated';
+  // Apply is a plain link to the job posting itself: the employer's own posting page when it is
+  // known, the posting on the job board otherwise — never a careers overview or company site.
+  const applyUrl = listing.directUrl || listing.jobUrl;
+  const posted = postedAgo(listing.postedDate, listing.postedText);
+  const applicants = applicantsLabel(listing.applicantsText, listing.applicantsCount);
+  const workplace = workplaceLabel(listing.isRemote, listing.workFromHomeType);
+  const promoted = listing.listingType === 'promoted' || listing.listingType === 'sponsored';
+  const employmentType = jobTypeLabel(listing.jobType);
+  const workChips = [workplace, employmentType].filter((chip): chip is string => Boolean(chip));
+  const criteria = [
+    { label: 'Seniority level', value: listing.jobLevel ? capitalize(listing.jobLevel) : null },
+    { label: 'Employment type', value: employmentType },
+    {
+      label: 'Job function',
+      value: listing.jobFunction && listing.jobFunction !== listing.jobLevel ? capitalize(listing.jobFunction) : null,
+    },
+    { label: 'Industries', value: listing.companyIndustry },
+  ].filter((entry): entry is { label: string; value: string } => Boolean(entry.value));
+  const extraFacts = [
+    { label: 'Experience', value: listing.experienceRange },
+    { label: 'Salary', value: salary },
+    { label: 'Open positions', value: listing.vacancyCount != null ? String(listing.vacancyCount) : null },
+    { label: 'Posted', value: posted ? capitalize(posted) : listing.postedDate ? formatPosted(listing.postedDate) : null },
+  ].filter((entry): entry is { label: string; value: string } => Boolean(entry.value));
+  const hasCriteriaSection = workChips.length > 0 || criteria.length > 0 || extraFacts.length > 0;
   const companyMetaTop = [
     listing.companyRating
       ? `${listing.companyRating} ★${listing.companyReviewsCount != null
@@ -84,32 +120,78 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
   return (
     <aside className="reader" aria-label="Listing details">
       <div className="reader-scroll">
-        <header className="reader-head">
-          <div className="reader-topline">
-            <div className="reader-title-block">
-              <div className="reader-title-row">
-                <ListingAvatar logo={listing.companyLogo} company={listing.company} size="lg" />
-                <div>
-                  <p className="reader-source">
-                    {sourceLabel(listing.source)}
-                    {listing.ats ? ` · ${atsLabel(listing.ats)}` : ''}
-                    {listing.postedDate ? ` · ${formatPosted(listing.postedDate)}` : ''}
-                  </p>
-                  <h2>{listing.title || 'Untitled listing'}</h2>
-                  <p className="reader-company">
-                    {listing.company || 'Company not stated'}
-                    {listing.location ? ` · ${listing.location}` : ''}
-                  </p>
-                </div>
-              </div>
+        <header className="reader-head li-topcard">
+          <div className="li-topcard-main">
+            <ListingAvatar logo={listing.companyLogo} company={listing.company} size="lg" />
+            <div className="li-topcard-copy">
+              <h2 className="li-title">{listing.title || 'Untitled listing'}</h2>
+              <p className="li-org">
+                {listing.companyUrl ? (
+                  <a href={listing.companyUrl} target="_blank" rel="noreferrer noopener">
+                    {listing.company || 'Company'}
+                  </a>
+                ) : (
+                  listing.company || 'Company not stated'
+                )}
+              </p>
+              {listing.location && <p className="li-location">{listing.location}</p>}
+              {(posted || applicants) && (
+                <p className="li-posted">
+                  {posted && <span>{capitalize(posted)}</span>}
+                  {applicants && <span>{applicants}</span>}
+                </p>
+              )}
+              <p className="li-channel">
+                {promoted ? 'Promoted by hirer · ' : ''}
+                {sourceLabel(listing.source)}
+                {listing.ats && listing.ats.toLowerCase() !== listing.source.toLowerCase()
+                  ? ` · Apply via ${atsLabel(listing.ats)}`
+                  : ''}
+              </p>
             </div>
-            <div className={`score-ring tier-${tier}`} style={{ '--score': listing.excluded ? 0 : listing.score } as CSSProperties}>
+            <div
+              className={`score-ring tier-${tier}`}
+              style={{ '--score': listing.excluded ? 0 : listing.score } as CSSProperties}
+            >
               <span className="ring-number">{listing.excluded ? '—' : listing.score}</span>
               <span className="ring-caption">{listing.excluded ? 'excluded' : 'match'}</span>
             </div>
           </div>
 
-          {(listing.excluded || listing.eligibility || listing.starred) && (
+          <div className="li-actions">
+            {statusTag && (
+              <div className="reader-state">
+                <span
+                  className={`app-badge reader-state-chip app-badge-${statusTag.variant}`}
+                  title={`Stage: ${statusTag.label}`}
+                >
+                  <span className="app-badge-label">{statusTag.label}</span>
+                </span>
+              </div>
+            )}
+            <div className="li-action-buttons">
+              <a
+                className="btn primary icon-text li-apply"
+                href={applyUrl}
+                target="_blank"
+                rel="noreferrer noopener"
+                title="Opens the job posting in a new tab — the employer's own posting page when it is known, the job board's posting otherwise. The agent-job Autofill extension fills the form, then mark it applied from the extension popup."
+              >
+                Apply <ExternalIcon />
+              </a>
+              <button
+                type="button"
+                className={`btn ghost icon-text ${listing.starred ? 'is-starred' : ''}`}
+                disabled={pending !== null}
+                onClick={() => void patch({ starred: !listing.starred }, 'star')}
+              >
+                <StarIcon filled={listing.starred} />
+                {listing.starred ? 'Starred' : 'Star'}
+              </button>
+            </div>
+          </div>
+
+          {(listing.excluded || listing.eligibility) && (
             <div className="reader-flags">
               {listing.excluded && <span className="flag excluded">Excluded by “{listing.excludedBy ?? 'keyword'}”</span>}
               {listing.eligibility === 'mismatch' && (
@@ -123,108 +205,19 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
                 </span>
               )}
               {listing.eligibility === 'verified' && <span className="flag eligibility-verified">Rules passed</span>}
-              {listing.starred && <span className="flag starred">Starred</span>}
             </div>
           )}
 
-          <div className="reader-actions">
-            {statusTag && (
-              <div className="reader-state">
-                <span
-                  className={`app-badge reader-state-chip app-badge-${statusTag.variant}`}
-                  title={`Stage: ${statusTag.label}`}
-                >
-                  <span className="app-badge-label">{statusTag.label}</span>
-                </span>
-              </div>
-            )}
-            <div className="reader-action-links">
-                <button
-                  type="button"
-                  className={`btn ghost icon-text ${listing.starred ? 'is-starred' : ''}`}
-                  disabled={pending !== null}
-                  onClick={() => void patch({ starred: !listing.starred }, 'star')}
-                >
-                  <StarIcon filled={listing.starred} />
-                  {listing.starred ? 'Starred' : 'Star'}
-                </button>
-                {primaryUrl && (
-                  <a
-                    className="btn primary icon-text"
-                    href={primaryUrl}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    title="Opens the posting in a new tab. The AgentJob Autofill extension fills the form, then mark it applied from the extension popup."
-                  >
-                    Open &amp; fill <ExternalIcon />
-                </a>
-              )}
-            </div>
-          </div>
-
           {actionError && <p className="reader-error" role="alert">{actionError}</p>}
-
-          <dl className="job-meta">
-            {listing.jobLevel && (
-              <div>
-                <dt>Seniority level</dt>
-                <dd>{capitalize(listing.jobLevel)}</dd>
-              </div>
-            )}
-            {listing.jobType && (
-              <div>
-                <dt>Employment type</dt>
-                <dd>{capitalize(listing.jobType)}</dd>
-              </div>
-            )}
-            {listing.jobFunction && listing.jobFunction !== listing.jobLevel && (
-              <div>
-                <dt>Job function</dt>
-                <dd>{capitalize(listing.jobFunction)}</dd>
-              </div>
-            )}
-            {listing.experienceRange && (
-              <div>
-                <dt>Experience</dt>
-                <dd>{listing.experienceRange}</dd>
-              </div>
-            )}
-            {listing.companyIndustry && (
-              <div>
-                <dt>Industries</dt>
-                <dd>{listing.companyIndustry}</dd>
-              </div>
-            )}
-            <div>
-              <dt>Work mode</dt>
-              <dd>{capitalize(workMode)}</dd>
-            </div>
-            {salary && (
-              <div>
-                <dt>Salary</dt>
-                <dd>{salary}</dd>
-              </div>
-            )}
-            <div>
-              <dt>Posted</dt>
-              <dd>{listing.postedDate ? formatPosted(listing.postedDate) : 'Not stated'}</dd>
-            </div>
-            {listing.directUrl && listing.jobUrl && listing.directUrl !== listing.jobUrl && (
-              <div>
-                <dt>Board listing</dt>
-                <dd><a href={listing.jobUrl} target="_blank" rel="noreferrer noopener">View on {sourceLabel(listing.source)}</a></dd>
-              </div>
-            )}
-          </dl>
         </header>
 
-        <section className="reader-section">
+        <section className="reader-section li-about">
           <h3>About the job</h3>
           {listing.description ? (
-            <div className="description-text job-description">{listing.description}</div>
+            <JobDescription text={listing.description} />
           ) : (
             <p className="section-note">
-              No full description is saved for this listing yet. Run another scan so AgentJob can read the full posting from JobSpy.
+              No full description is saved for this listing yet. Run another scan so agent-job can read the full posting from the job board.
             </p>
           )}
           {listingSkills.length > 0 && (
@@ -243,8 +236,37 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
               <p className="job-contact">{listing.emails}</p>
             </div>
           )}
-          <p className="seen-note">First seen {formatDateTime(listing.firstSeenAt)} · Last seen {formatDateTime(listing.lastSeenAt)}</p>
         </section>
+
+        {hasCriteriaSection && (
+          <section className="reader-section li-criteria">
+            {workChips.length > 0 && (
+              <div className="li-chips">
+                {workChips.map((chip) => (
+                  <span className="li-chip" key={chip}>
+                    <CheckIcon width={13} height={13} /> {chip}
+                  </span>
+                ))}
+              </div>
+            )}
+            {(criteria.length > 0 || extraFacts.length > 0) && (
+              <dl className="job-meta li-criteria-grid">
+                {criteria.map((entry) => (
+                  <div key={entry.label}>
+                    <dt>{entry.label}</dt>
+                    <dd>{entry.value}</dd>
+                  </div>
+                ))}
+                {extraFacts.map((entry) => (
+                  <div key={entry.label}>
+                    <dt>{entry.label}</dt>
+                    <dd>{entry.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+          </section>
+        )}
 
         {hasCompanySection && (
           <section className="reader-section">
@@ -269,7 +291,7 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
         )}
 
         <section className="reader-section">
-          <h3>Why this score</h3>
+          <h3>Match skills</h3>
           {listing.scoreLines.length === 0 ? (
             <p className="section-note">This listing has not been scored against the current profile yet.</p>
           ) : (
@@ -317,6 +339,10 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
             </div>
           </section>
         )}
+
+        <p className="seen-note">
+          First seen {formatDateTime(listing.firstSeenAt)} · Last seen {formatDateTime(listing.lastSeenAt)}
+        </p>
       </div>
     </aside>
   );
