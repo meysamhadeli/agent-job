@@ -51,26 +51,12 @@ export const BOARDS: { id: string; label: string }[] = [
   { id: 'xing', label: 'XING' },
 ];
 
-export const EXTRA_BOARDS: { id: string; label: string }[] = [
-  { id: 'bayt', label: 'Bayt' },
-  { id: 'naukri', label: 'Naukri' },
-  { id: 'bdjobs', label: 'BDJobs' },
-  { id: 'hellowork', label: 'HelloWork' },
-  { id: 'seek', label: 'Seek' },
-];
-
 export const HOURS_OPTIONS: { value: string; label: string }[] = [
   { value: '24', label: 'Last 24 hours' },
   { value: '168', label: 'Last 7 days' },
   { value: '720', label: 'Last 30 days' },
   { value: '2160', label: 'Last 90 days' },
   { value: '', label: 'Any time' },
-];
-
-export const RESULTS_OPTIONS: string[] = ['25', '50', '100', '200', '400', '600', '1000'];
-export const CURRENCIES: string[] = [
-  'EUR', 'USD', 'GBP', 'CHF', 'CAD', 'AUD', 'NZD', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK',
-  'HUF', 'RON', 'BGN', 'TRY', 'INR', 'AED', 'SAR', 'SGD', 'JPY', 'CNY', 'BRL', 'MXN', 'ZAR',
 ];
 
 export interface CountryOption {
@@ -141,27 +127,3 @@ export const COUNTRIES: CountryOption[] = [
   { code: 'SI', name: 'Slovenia', indeed: 'slovenia', currency: 'EUR' },
 ];
 
-export const JOB_TYPES: { value: string; label: string }[] = [
-  { value: '', label: 'Any type' },
-  { value: 'fulltime', label: 'Full-time' },
-  { value: 'parttime', label: 'Part-time' },
-  { value: 'contract', label: 'Contract' },
-  { value: 'temporary', label: 'Temporary' },
-  { value: 'internship', label: 'Internship' },
-  { value: 'perdiem', label: 'Per diem' },
-  { value: 'other', label: 'Other' },
-  { value: 'volunteer', label: 'Volunteer' },
-];
-
-export const INDEED_COUNTRIES: { value: string; label: string }[] = [
-  { value: 'usa', label: 'United States' },
-  { value: 'germany', label: 'Germany' },
-  { value: 'austria', label: 'Austria' },
-  { value: 'switzerland', label: 'Switzerland' },
-  { value: 'united kingdom', label: 'United Kingdom' },
-  { value: 'netherlands', label: 'Netherlands' },
-  { value: 'france', label: 'France' },
-  { value: 'canada', label: 'Canada' },
-  { value: 'australia', label: 'Australia' },
-  { value: 'india', label: 'India' },
-];

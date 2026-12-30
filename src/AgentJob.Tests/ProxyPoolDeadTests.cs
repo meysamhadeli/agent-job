@@ -1,4 +1,4 @@
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 
 namespace AgentJob.Tests;
 

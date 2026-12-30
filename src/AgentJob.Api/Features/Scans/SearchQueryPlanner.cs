@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Features.Cv;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scoring;
 
 namespace AgentJob.Api.Features.Scans;

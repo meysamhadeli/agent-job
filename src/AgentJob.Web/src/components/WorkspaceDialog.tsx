@@ -186,7 +186,7 @@ function toPayload(form: FormState): WorkspacePayload {
       terms: splitList(form.terms),
       description: form.description.trim(),
       location: searchLocation,
-      resultsPerTerm: Math.max(1, Math.min(1000, toNumber(form.resultsPerTerm, 1000))),
+      resultsPerTerm: Math.max(1, Math.min(2000, toNumber(form.resultsPerTerm, 1000))),
       hoursOld: form.hoursOld === '' ? null : Math.max(1, toNumber(form.hoursOld, 720)),
 
       remoteOnly: form.remoteOnly,
@@ -588,13 +588,13 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   id="ws-results-per-term"
                   type="number"
                   min={1}
-                  max={1000}
+                  max={2000}
                   value={form.resultsPerTerm}
                   onChange={(event) => update('resultsPerTerm', event.target.value)}
                 />
                 <span className="hint">
-                  How many jobs the scan collects per keyword per board (1–1000). Boards cap a single search at about
-                  1000 results.
+                  How many jobs the scan collects per keyword per board (1–2000). Boards may return fewer results
+                  than asked for a single search.
                 </span>
               </div>
             </div>

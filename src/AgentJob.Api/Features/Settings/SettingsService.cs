@@ -1,17 +1,12 @@
 using System.Text.Json;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Settings;
 
 public sealed record AppSettingsDto(
-    bool TelegramEnabled,
-    string TelegramBotToken,
-    string TelegramChatId,
-    bool TelegramNotifyScans,
-    bool TelegramNotifyStrongMatches,
     string ApplicationMode,
     bool AutoCoverLetter,
     bool AutoAttachResume,
@@ -31,11 +26,6 @@ public sealed record AppSettingsDto(
     IReadOnlyList<string> Proxies);
 
 public sealed record UpdateAppSettingsRequest(
-    bool? TelegramEnabled,
-    string? TelegramBotToken,
-    string? TelegramChatId,
-    bool? TelegramNotifyScans,
-    bool? TelegramNotifyStrongMatches,
     string? ApplicationMode,
     bool? AutoCoverLetter,
     bool? AutoAttachResume,
@@ -56,19 +46,10 @@ public sealed record UpdateAppSettingsRequest(
 /// <summary>The general proxy settings: whether the saved proxies are used and the list itself.</summary>
 public sealed record ProxySettings(bool Enabled, IReadOnlyList<string> Proxies);
 
-public sealed record TelegramTestRequest(string? BotToken, string? ChatId);
-
-public sealed record TelegramTestResponse(bool Ok, string Message);
-
 public sealed class SettingsService(
     IDbContextFactory<AgentJobDb> dbFactory,
     CrawlerSettingsStore? crawler = null)
 {
-    private const string TelegramEnabledKey = "TelegramEnabled";
-    private const string TelegramTokenKey = "TelegramBotToken";
-    private const string TelegramChatIdKey = "TelegramChatId";
-    private const string TelegramNotifyScansKey = "TelegramNotifyScans";
-    private const string TelegramNotifyStrongKey = "TelegramNotifyStrongMatches";
     private const string ApplicationModeKey = "ApplicationMode";
     private const string AutoCoverLetterKey = "AutoCoverLetter";
     private const string AutoAttachResumeKey = "AutoAttachResume";
@@ -100,11 +81,6 @@ public sealed class SettingsService(
         if (mode is not ("collect" or "auto")) mode = "collect";
         var proxy = ReadProxySettings(rows);
         return new AppSettingsDto(
-            ReadBool(rows, TelegramEnabledKey, false),
-            rows.GetValueOrDefault(TelegramTokenKey, ""),
-            rows.GetValueOrDefault(TelegramChatIdKey, ""),
-            ReadBool(rows, TelegramNotifyScansKey, true),
-            ReadBool(rows, TelegramNotifyStrongKey, true),
             mode,
             ReadBool(rows, AutoCoverLetterKey, true),
             ReadBool(rows, AutoAttachResumeKey, true),
@@ -225,11 +201,6 @@ public sealed class SettingsService(
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var rows = await db.AppSettings.ToDictionaryAsync(row => row.Key, row => row, cancellationToken);
 
-        SetBool(db, rows, TelegramEnabledKey, request.TelegramEnabled);
-        SetString(db, rows, TelegramTokenKey, request.TelegramBotToken?.Trim());
-        SetString(db, rows, TelegramChatIdKey, request.TelegramChatId?.Trim());
-        SetBool(db, rows, TelegramNotifyScansKey, request.TelegramNotifyScans);
-        SetBool(db, rows, TelegramNotifyStrongKey, request.TelegramNotifyStrongMatches);
         if (request.ApplicationMode is not null)
         {
             var mode = request.ApplicationMode.Trim().ToLowerInvariant();

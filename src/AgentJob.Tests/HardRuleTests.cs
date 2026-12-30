@@ -1,8 +1,8 @@
 using AgentJob.Api.Data;
-using AgentJob.Api.Features;
+using AgentJob.Api.Features.Dtos;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scoring;
 
 namespace AgentJob.Tests;
@@ -162,6 +162,7 @@ public class HardRuleTests
         var defaults = new SourceOptions().Normalized();
         Assert.Equal(["linkedin", "indeed"], defaults.Boards);
         Assert.Equal(1000, defaults.ResultsPerTerm);
+        Assert.Equal(2000, new SourceOptions { ResultsPerTerm = 5000 }.Normalized().ResultsPerTerm);
         // LinkedIn previews carry no logo or description: the default reads the maximum of pages.
         Assert.Equal(100, defaults.MaxDetailsPerRun);
 

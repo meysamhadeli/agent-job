@@ -1,21 +1,18 @@
 using System.Text;
 using AgentJob.Api.Data;
-using AgentJob.Api.Features;
+using AgentJob.Api.Features.Dtos;
 using AgentJob.Api.Features.Applications;
 using AgentJob.Api.Features.Assistant;
 using AgentJob.Api.Features.Autofill;
-using AgentJob.Api.Features.Backups;
 using AgentJob.Api.Features.Candidate;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Listings;
 using AgentJob.Api.Features.Contacts;
-using AgentJob.Api.Features.Notifications;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Settings;
 using AgentJob.Api.Features.System;
-using AgentJob.Api.Features.Workspaces;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -52,8 +49,6 @@ public static class ApiEndpoints
         workspaces.MapGet("/{id:guid}/runs", ListRunsAsync);
         workspaces.MapGet("/{id:guid}/listings", ListListingsAsync);
         workspaces.MapGet("/{id:guid}/export", ExportAsync);
-        workspaces.MapGet("/{id:guid}/application-batches", ListApplicationBatchesAsync);
-        workspaces.MapPost("/{id:guid}/application-batches", StartApplicationBatchAsync);
 
         var runs = api.MapGroup("/runs");
         runs.MapGet("/{id:guid}", GetRunAsync);
@@ -68,27 +63,7 @@ public static class ApiEndpoints
         listings.MapPost("/{id:guid}/refresh", RefreshListingDetailsAsync);
         listings.MapPost("/{id:guid}/apply-url", ResolveListingApplyUrlAsync);
         listings.MapPost("/{id:guid}/ai-evaluate", EvaluateListingAiAsync);
-        listings.MapPost("/{id:guid}/apply", StartApplicationAsync);
         listings.MapPost("/{id:guid}/contacts/find", FindContactsAsync);
-
-        var applications = api.MapGroup("/applications");
-        applications.MapGet("", ListApplicationsAsync);
-        applications.MapGet("/{id:guid}", GetApplicationAsync);
-        applications.MapPost("/{id:guid}/resume", ResumeApplicationAsync);
-        applications.MapPost("/{id:guid}/submit", SubmitApplicationAsync);
-        applications.MapPost("/{id:guid}/cancel", CancelApplicationAsync);
-        applications.MapDelete("/{id:guid}", DeleteApplicationAsync);
-        applications.MapDelete("", ClearApplicationsAsync);
-
-        var batches = api.MapGroup("/application-batches");
-        batches.MapGet("/{id:guid}", GetApplicationBatchAsync);
-        batches.MapPost("/{id:guid}/pause", PauseApplicationBatchAsync);
-        batches.MapPost("/{id:guid}/resume", ResumeApplicationBatchAsync);
-        batches.MapPost("/{id:guid}/cancel", CancelApplicationBatchAsync);
-        batches.MapPost("/{id:guid}/skip-current", SkipApplicationBatchCurrentAsync);
-
-        var questions = api.MapGroup("/application-questions");
-        questions.MapPost("/{id:guid}/answer", AnswerQuestionAsync);
 
         var contacts = api.MapGroup("/contacts");
         contacts.MapGet("", ListContactsAsync);
@@ -107,11 +82,6 @@ public static class ApiEndpoints
         var settings = api.MapGroup("/settings");
         settings.MapGet("", GetSettingsAsync);
         settings.MapPut("", UpdateSettingsAsync);
-        settings.MapPost("/telegram/test", TestTelegramAsync);
-
-        var backup = api.MapGroup("/backup");
-        backup.MapGet("", ExportBackupAsync);
-        backup.MapPost("/restore", RestoreBackupAsync);
 
         var autofill = api.MapGroup("/autofill");
         autofill.MapGet("/config", GetAutofillConfigAsync);
@@ -375,121 +345,6 @@ public static class ApiEndpoints
         CancellationToken cancellationToken) =>
         Results.Ok(new AiEvaluationResponseDto(await assistant.EvaluateListingAsync(id, cancellationToken), "AI evaluation ready."));
 
-    private static async Task<IResult> StartApplicationAsync(
-        Guid id,
-        ApplicationService service,
-        [FromQuery] string? mode,
-        CancellationToken cancellationToken)
-    {
-        var attempt = await service.StartAsync(id, mode, cancellationToken);
-        return Results.Accepted($"/api/applications/{attempt.Id}", attempt);
-    }
-
-    private static async Task<IResult> ListApplicationsAsync(
-        ApplicationService service,
-        [FromQuery] Guid? listingId,
-        [FromQuery] Guid? workspaceId,
-        [FromQuery] int? take,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.ListAsync(listingId, workspaceId, take ?? 50, cancellationToken));
-
-    private static async Task<IResult> GetApplicationAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.GetAsync(id, cancellationToken));
-
-    private static async Task<IResult> ResumeApplicationAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.ResumeAsync(id, cancellationToken));
-
-    private static async Task<IResult> SubmitApplicationAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.SubmitAsync(id, cancellationToken));
-
-    private static async Task<IResult> CancelApplicationAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.CancelAsync(id, cancellationToken));
-
-    private static async Task<IResult> DeleteApplicationAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken)
-    {
-        if (!await service.DeleteAsync(id, cancellationToken))
-            throw new NotFoundException("Application attempt not found.");
-        return Results.NoContent();
-    }
-
-    private static async Task<IResult> ClearApplicationsAsync(
-        ApplicationService service,
-        [FromQuery] Guid workspaceId,
-        CancellationToken cancellationToken)
-    {
-        var removed = await service.ClearAsync(workspaceId, cancellationToken);
-        return Results.Ok(new ClearApplicationsResponseDto(removed));
-    }
-
-    private static async Task<IResult> ListApplicationBatchesAsync(
-        Guid id,
-        ApplicationService service,
-        [FromQuery] int? take,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.ListBatchesAsync(id, take ?? 10, cancellationToken));
-
-    private static async Task<IResult> StartApplicationBatchAsync(
-        Guid id,
-        StartApplicationBatchRequest request,
-        ApplicationService service,
-        CancellationToken cancellationToken)
-    {
-        var batch = await service.StartBatchAsync(id, request, cancellationToken);
-        return Results.Accepted($"/api/application-batches/{batch.Id}", batch);
-    }
-
-    private static async Task<IResult> GetApplicationBatchAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.GetBatchAsync(id, cancellationToken));
-
-    private static async Task<IResult> PauseApplicationBatchAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.PauseBatchAsync(id, cancellationToken));
-
-    private static async Task<IResult> ResumeApplicationBatchAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.ResumeBatchAsync(id, cancellationToken));
-
-    private static async Task<IResult> CancelApplicationBatchAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.CancelBatchAsync(id, cancellationToken));
-
-    private static async Task<IResult> SkipApplicationBatchCurrentAsync(
-        Guid id,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.SkipBatchCurrentAsync(id, cancellationToken));
-
-    private static async Task<IResult> AnswerQuestionAsync(
-        Guid id,
-        AnswerQuestionRequest request,
-        ApplicationService service,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await service.AnswerQuestionAsync(id, request.Answer, cancellationToken));
-
     private static async Task<IResult> FindContactsAsync(
         Guid id,
         ContactService service,
@@ -577,37 +432,4 @@ public static class ApiEndpoints
         SettingsService service,
         CancellationToken cancellationToken) =>
         Results.Ok(await service.UpdateAsync(request, cancellationToken));
-
-    private static async Task<IResult> TestTelegramAsync(
-        [FromBody] TelegramTestRequest? request,
-        TelegramNotifier notifier,
-        CancellationToken cancellationToken) =>
-        Results.Ok(await notifier.SendTestAsync(request?.BotToken, request?.ChatId, cancellationToken));
-
-    private static async Task<IResult> ExportBackupAsync(BackupService service, TimeProvider time, CancellationToken cancellationToken)
-    {
-        var backup = await service.ExportAsync(cancellationToken);
-        var stamp = time.GetUtcNow().ToString("yyyyMMdd-HHmm");
-        var json = WorkspaceJson.Write(backup);
-        return Results.File(Encoding.UTF8.GetBytes(json), "application/json", $"autojob-backup-{stamp}.json");
-    }
-
-    private static async Task<IResult> RestoreBackupAsync(
-        HttpRequest request,
-        [FromQuery] string? mode,
-        BackupService service,
-        CancellationToken cancellationToken)
-    {
-        BackupFile? backup;
-        try
-        {
-            backup = await System.Text.Json.JsonSerializer.DeserializeAsync<BackupFile>(
-                request.Body, WorkspaceJson.Options, cancellationToken);
-        }
-        catch (System.Text.Json.JsonException)
-        {
-            throw new ValidationProblemException("The backup file is not valid JSON.");
-        }
-        return Results.Ok(await service.RestoreAsync(backup, mode ?? "merge", cancellationToken));
-    }
 }

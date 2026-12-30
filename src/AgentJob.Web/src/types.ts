@@ -35,12 +35,6 @@ export interface SourceOptions {
   maxDetailsPerRun?: number;
 }
 
-export interface SuggestSearchTermsResult {
-  keywords: string[];
-  terms: string[];
-  aiUsed: boolean;
-}
-
 export interface DraftDescriptionResult {
   description: string;
   aiUsed: boolean;
@@ -220,13 +214,6 @@ export interface AiEvaluation {
   evaluatedAt: string | null;
 }
 
-export interface LivenessBatchResult {
-  checked: number;
-  active: number;
-  expired: number;
-  uncertain: number;
-}
-
 export interface ListingDetail extends Omit<ListingSummary, 'hasDescription' | 'workFromHomeType'> {
   externalId: string;
   ats: string;
@@ -255,11 +242,6 @@ export interface ListingDetail extends Omit<ListingSummary, 'hasDescription' | '
 }
 
 export interface AppSettings {
-  telegramEnabled: boolean;
-  telegramBotToken: string;
-  telegramChatId: string;
-  telegramNotifyScans: boolean;
-  telegramNotifyStrongMatches: boolean;
   applicationMode: 'collect' | 'auto';
   autoCoverLetter: boolean;
   autoAttachResume: boolean;
@@ -312,142 +294,6 @@ export interface CandidateProfile {
 
 export type CandidatePayload = Partial<CandidateProfile>;
 
-export interface FieldOption {
-  value: string;
-  label: string;
-}
-
-export interface ApplicationQuestion {
-  id: string;
-  attemptId: string;
-  listingId: string;
-  label: string;
-  fieldType: string;
-  options: FieldOption[];
-  answer: string;
-  answered: boolean;
-  createdAt: string;
-  answeredAt: string | null;
-}
-
-export interface ApplicationFilledField {
-  label: string;
-  value: string;
-  kind: string;
-}
-
-export interface ApplicationEvidence {
-  url: string;
-  pageTitle: string;
-  fieldsFilled: number;
-  filledFields: ApplicationFilledField[];
-  filledLabels: string[];
-  skippedLabels: string[];
-  notes: string[];
-  confirmationText: string | null;
-  capturedAt: string | null;
-  submitClicked: boolean;
-  confirmed: boolean;
-  unconfirmed: boolean;
-  ats: string;
-}
-
-export interface ApplicationAttempt {
-  id: string;
-  listingId: string;
-  workspaceId: string;
-  mode: string;
-  status: string;
-  currentUrl: string;
-  pageTitle: string;
-  note: string;
-  error: string;
-  fieldsFilled: number;
-  questions: ApplicationQuestion[];
-  listingTitle: string;
-  company: string;
-  createdAt: string;
-  startedAt: string | null;
-  finishedAt: string | null;
-  updatedAt: string | null;
-  evidence: ApplicationEvidence | null;
-}
-
-export interface ApplicationBatchItem {
-  id: string;
-  listingId: string;
-  position: number;
-  status: string;
-  attemptId: string | null;
-  title: string;
-  company: string;
-  error: string;
-  updatedAt: string;
-}
-
-export interface ApplicationBatch {
-  id: string;
-  workspaceId: string;
-  mode: string;
-  scope: string;
-  status: string;
-  note: string;
-  error: string;
-  totalCount: number;
-  processedCount: number;
-  submittedCount: number;
-  preparedCount: number;
-  needsUserCount: number;
-  failedCount: number;
-  skippedCount: number;
-  currentListingId: string | null;
-  currentAttemptId: string | null;
-  currentTitle: string;
-  currentCompany: string;
-  items: ApplicationBatchItem[];
-  createdAt: string;
-  startedAt: string | null;
-  finishedAt: string | null;
-  updatedAt: string | null;
-}
-
-export interface Contact {
-  id: string;
-  listingId: string;
-  workspaceId: string;
-  name: string;
-  role: string;
-  profileUrl: string;
-  source: string;
-  note: string;
-  status: string;
-  createdAt: string;
-  sentAt: string | null;
-}
-
-export interface FindContactsResponse {
-  contacts: Contact[];
-  message: string;
-}
-
-export interface Diagnostics {
-  version: string;
-  dataDirectory: string;
-  databasePath: string;
-  databaseBytes: number;
-  workspaces: number;
-  listings: number;
-  activeApplications: number;
-  pendingQuestions: number;
-  contacts: number;
-  browserReady: boolean;
-  browserError: string | null;
-  browserProfileDirectory: string;
-  aiConfigured: boolean;
-  telegramConfigured: boolean;
-  checkedAt: string;
-}
-
 export interface AssistantMessage {
   role: 'user' | 'assistant';
   content: string;
@@ -461,17 +307,6 @@ export interface AssistantChatResponse {
 export interface AssistantTestResult {
   ok: boolean;
   message: string;
-}
-
-export interface TelegramTestResult {
-  ok: boolean;
-  message: string;
-}
-
-export interface RestoreResult {
-  workspaces: number;
-  listings: number;
-  mode: string;
 }
 
 export interface ApplicationStateCounts {

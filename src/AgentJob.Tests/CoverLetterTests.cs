@@ -1,7 +1,7 @@
 using System.Text;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.CoverLetters;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using UglyToad.PdfPig;
 
 namespace AgentJob.Tests;

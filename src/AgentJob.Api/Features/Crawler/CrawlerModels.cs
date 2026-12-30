@@ -1,4 +1,4 @@
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>What a crawler reports about itself on the health check.</summary>
 public sealed record CrawlerInfo(string Name, string Version);

@@ -2,10 +2,10 @@ using System.Text.Json;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Applications;
 using AgentJob.Api.Features.Assistant;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scoring;
 
-namespace AgentJob.Api.Features;
+namespace AgentJob.Api.Features.Dtos;
 
 public sealed record ScanIssueDto(
     string Severity,

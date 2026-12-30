@@ -63,8 +63,6 @@ public sealed record FieldFill(
     string Label = "",
     int Frame = 0);
 
-public sealed record ApplicationFilledField(string Label, string Value, string Kind);
-
 public sealed record QuestionRequest(
     string FieldKey,
     string Label,
@@ -75,20 +73,3 @@ public sealed record FormMapping(
     IReadOnlyList<FieldFill> Fills,
     IReadOnlyList<QuestionRequest> Questions,
     IReadOnlyList<string> Notes);
-
-public sealed record ApplicationEvidence
-{
-    public string Url { get; init; } = "";
-    public string PageTitle { get; init; } = "";
-    public int FieldsFilled { get; init; }
-    public List<ApplicationFilledField> FilledFields { get; init; } = [];
-    public List<string> FilledLabels { get; init; } = [];
-    public List<string> SkippedLabels { get; init; } = [];
-    public List<string> Notes { get; init; } = [];
-    public string? ConfirmationText { get; init; }
-    public bool SubmitClicked { get; init; }
-    public bool Confirmed { get; init; }
-    public bool Unconfirmed { get; init; }
-    public string Ats { get; init; } = "";
-    public DateTimeOffset CapturedAt { get; init; }
-}

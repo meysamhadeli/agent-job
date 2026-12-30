@@ -1,7 +1,7 @@
 using System.Text.RegularExpressions;
 using AgentJob.Api.Data;
 
-namespace AgentJob.Api.Features.Profiles;
+namespace AgentJob.Api.Features.Workspaces;
 
 /// <summary>
 /// The resume text that AI prompts, search planning and scoring may read: the pasted text

@@ -64,53 +64,6 @@ export function atsLabel(vendor: string): string {
   return ATS_LABELS[vendor] ?? vendor;
 }
 
-export const LIVENESS_LABELS: Record<string, string> = {
-  active: 'Live',
-  expired: 'Expired',
-  uncertain: 'Unverified',
-};
-
-export function livenessLabel(status: string): string {
-  return LIVENESS_LABELS[status] ?? 'Not checked';
-}
-
-export const APPLICATION_STATUS_LABELS: Record<string, string> = {
-  queued: 'Queued',
-  opening: 'Opening',
-  needs_user: 'Needs you',
-  needs_input: 'Needs answers',
-  ready: 'Ready to submit',
-  submit_requested: 'Submitting',
-  submitting: 'Submitting',
-  submitted: 'Submitted',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
-};
-
-export function applicationStatusLabel(status: string): string {
-  return APPLICATION_STATUS_LABELS[status] ?? status;
-}
-
-export const CONTACT_STATUS_LABELS: Record<string, string> = {
-  found: 'Found',
-  drafted: 'Drafted',
-  approved: 'Approved',
-  sent: 'Sent',
-  skipped: 'Skipped',
-  failed: 'Failed',
-};
-
-export function contactStatusLabel(status: string): string {
-  return CONTACT_STATUS_LABELS[status] ?? status;
-}
-
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export function formatPosted(date: string | null | undefined): string {
   if (!date) return 'Date not stated';
   const parsed = new Date(date + 'T00:00:00');
@@ -218,8 +171,4 @@ export function scoreTier(score: number, excluded: boolean, minScore: number): S
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return 'Something went wrong.';
-}
-
-export function plural(count: number, one: string, many = `${one}s`): string {
-  return `${count} ${count === 1 ? one : many}`;
 }

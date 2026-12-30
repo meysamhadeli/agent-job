@@ -3,7 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>
 /// Direct LinkedIn scraper: the guest
@@ -27,7 +27,7 @@ public sealed partial class LinkedInBoardScraper(
     /// <summary>Jobs in one jobs/search page (the public search page returns 60 cards, measured).</summary>
     public const int SearchPageResults = 60;
 
-    public const int MaxResults = 1000;
+    public const int MaxResults = 2000;
     public const string BaseUrl = "https://www.linkedin.com";
 
     /// <summary>How often one guest search page is asked again after a 429 before the batch gives up.</summary>

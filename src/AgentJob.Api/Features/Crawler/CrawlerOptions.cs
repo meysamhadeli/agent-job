@@ -1,4 +1,4 @@
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 public sealed class CrawlerOptions
 {

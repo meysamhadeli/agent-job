@@ -1,6 +1,6 @@
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -206,7 +206,7 @@ public class CompanyLogoServiceTests : IAsyncLifetime
             Options.Create(new CrawlerOptions { LinkedInPageDelayMilliseconds = 0, RateLimitRetryCount = 0 }));
 
         await using var db = factory.CreateDbContext();
-        var issues = new List<AgentJob.Api.Features.ScanIssue>();
+        var issues = new List<AgentJob.Api.Features.Dtos.ScanIssue>();
         var updated = await service.FetchMissingLogosAsync(db, listings, issues);
 
         Assert.Equal(0, updated);

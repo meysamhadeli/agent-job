@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text;
 using AgentJob.Api.Features.Cv;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scans;
 
 namespace AgentJob.Api.Features.Scoring;

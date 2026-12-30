@@ -1,10 +1,10 @@
 using System.Security.Cryptography;
 using System.Text;
 using AgentJob.Api.Data;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Scoring;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Listings;

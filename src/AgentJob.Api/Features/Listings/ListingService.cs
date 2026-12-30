@@ -3,7 +3,8 @@ using System.Text;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.CoverLetters;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
+using AgentJob.Api.Features.Dtos;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Listings;

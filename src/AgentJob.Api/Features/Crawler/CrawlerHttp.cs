@@ -1,9 +1,10 @@
 using AgentJob.Api.Features.Common;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 public sealed record CrawlerHttpRequest(
     HttpMethod Method,
@@ -40,7 +41,7 @@ public sealed class CrawlerHttpSession(
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
 
     private readonly CookieContainer _cookies = new();
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Proxy, bool Cookies, bool Redirect), HttpClient> _clients = new();
+    private readonly ConcurrentDictionary<(string Proxy, bool Cookies, bool Redirect), HttpClient> _clients = new();
     private int _proxyIndex = -1;
 
     public bool Rotates => proxies.Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1;

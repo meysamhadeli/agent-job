@@ -1,7 +1,8 @@
 using System.Text;
 using AgentJob.Api.Data;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using AgentJob.Api.Features.Common;
+using AgentJob.Api.Features.Dtos;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 

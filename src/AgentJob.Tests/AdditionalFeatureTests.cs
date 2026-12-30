@@ -1,9 +1,9 @@
 using AgentJob.Api.Data;
-using AgentJob.Api.Features;
+using AgentJob.Api.Features.Dtos;
 using AgentJob.Api.Features.Applications;
 using AgentJob.Api.Features.Assistant;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 
 namespace AgentJob.Tests;
 

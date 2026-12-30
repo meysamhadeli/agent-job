@@ -1,17 +1,17 @@
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging.Abstractions;
 
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>
 /// Searches boards with the in-process direct scrapers (LinkedIn, Indeed and Xing). Every
 /// record is already complete (<see cref="CrawlerSearchResponse.Complete"/>), so no detail read
 /// round trip is needed, while the scan keeps its pacing, retry and cooldown logic.
 /// </summary>
-public sealed class DirectCrawlerSearchProvider(
+public sealed class BoardsCrawlerSearchProvider(
     IOptions<CrawlerOptions>? options = null,
     ProxyPool? proxyPool = null,
-    ILogger<DirectCrawlerSearchProvider>? logger = null,
+    ILogger<BoardsCrawlerSearchProvider>? logger = null,
     TimeProvider? timeProvider = null,
     Func<CrawlerOptions, IReadOnlyList<string>, ICrawlerHttp>? httpFactory = null) : ICrawlerSearchProvider
 {

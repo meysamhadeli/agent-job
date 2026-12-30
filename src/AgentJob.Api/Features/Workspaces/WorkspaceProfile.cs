@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace AgentJob.Api.Features.Profiles;
+namespace AgentJob.Api.Features.Workspaces;
 
 public sealed record SearchProfile
 {
@@ -77,7 +77,7 @@ public sealed record SearchProfile
 
 public sealed record SourceOptions
 {
-    public const int MaxResultsPerTerm = 1000;
+    public const int MaxResultsPerTerm = 2000;
     public const int MaxTerms = 20;
 
     public List<string> Boards { get; init; } = ["linkedin", "indeed"];

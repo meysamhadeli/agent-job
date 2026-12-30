@@ -14,11 +14,11 @@ It never auto-submits applications.
 
 | Path | Stack | Notes |
 | --- | --- | --- |
-| `src/AgentJobDotNet.slnx` | .NET 10 solution | API + tests |
+| `src/AgentJob.slnx` | .NET 10 solution | API + tests |
 | `src/AgentJob.Api/` | ASP.NET Core minimal API, EF Core + SQLite | feature folders under `Features/`, endpoints in `Endpoints/ApiEndpoints.cs` |
 | `src/AgentJob.Tests/` | xUnit | 278 tests, in-memory SQLite |
 | `src/AgentJob.Web/` | React 18 + TypeScript + Vite | plain CSS in `src/styles.css`, API client in `src/api.ts` |
-| `src/AgentJob.Desktop/` | Electron + electron-builder | Windows desktop shell; bundles built renderer + self-contained API in NSIS installer |
+| `src/AgentJob.Desktop/` | Electron + electron-builder | Windows desktop shell; always rebuilt from the web frontend app (`npm run dist`); bundles built renderer + self-contained API in NSIS installer |
 | `src/AgentJob.Extension/` | Chrome MV3 | content scripts + popup; `background.js` proxies API calls |
 
 API data is shared between the web API and Electron desktop in
@@ -31,7 +31,7 @@ shared database is still empty. `Storage:DatabasePath` overrides the DB path
 
 ## Commands (run from repo root)
 
-- Build: `dotnet build src/AgentJobDotNet.slnx --nologo -v:q`
+- Build: `dotnet build src/AgentJob.slnx --nologo -v:q`
 - Test: `dotnet test src/AgentJob.Tests/AgentJob.Tests.csproj --nologo --no-build -v:m`
 - API: `dotnet run --project src/AgentJob.Api --launch-profile http` (port 5229)
 - Web: `cd src/AgentJob.Web && npm run dev` (port 5173, proxies `/api` to 5229);
@@ -48,9 +48,10 @@ Gotchas:
   first (`taskkill //IM AgentJob.Api.exe //F` on Windows) and restart after.
 - Tests run against a fresh in-memory SQLite DB per test; time is injected via
   `TimeProvider`, never `DateTime.UtcNow` in services.
-- Scans scrape LinkedIn, Indeed and XING **inside the API** (`Crawler/`:
-  `LinkedInBoardScraper`, `IndeedBoardScraper`, `XingBoardScraper`,
-  `CrawlerHttpSession`, wired through `DirectCrawlerSearchProvider` in `Program.cs`
+- Scans scrape LinkedIn, Indeed and XING **inside the API** (`Features/Crawler/`:
+  `Boards/LinkedInBoardScraper`, `Boards/IndeedBoardScraper`,
+  `Boards/XingBoardScraper`, `CrawlerHttpSession`, wired through
+  `Boards/BoardsCrawlerSearchProvider` in `Program.cs`
   behind `ICrawlerSearchProvider`). There is no external crawler process and no
   MCP server: the scrapers are plain C# in the API and return complete records
   (`CrawlerSearchResponse.Complete`), so `ScanService` skips the detail round trip.
@@ -78,7 +79,7 @@ Gotchas:
   Glassdoor was removed: it sits behind a Cloudflare wall on every IP and no longer works.
   `CrawlerOptions` holds the tuning (`Crawler` section in `appsettings.json`),
   `CrawlerSettings` the editable overrides (`CrawlerSettingsStore` /
-  `LiveCrawlerOptions` in `Crawler/CrawlerSettings.cs`), `CrawlerModels` the request/
+  `LiveCrawlerOptions` in `Features/Crawler/CrawlerSettings.cs`), `CrawlerModels` the request/
   response/job records. Proxies are **not** part of the crawler settings: they live in the
   general settings' **Proxy** tab (`SettingsDialog.tsx` → `ProxyPanel.tsx`, stored as the
   `ProxyEnabled` / `ProxyList` app-setting rows, applied live through
@@ -128,7 +129,7 @@ Gotchas:
   with Retry now / Skip) and asks the same batch again from the same offset (only while
   `RateLimitRetryCount` allows retries — with 0 the board is left alone for the run and
   the cooldown is just written down for the next scan).
-  The LinkedIn scraper (`Crawler/Direct/LinkedInBoardScraper.cs`) is what keeps a
+  The LinkedIn scraper (`Features/Crawler/Boards/LinkedInBoardScraper.cs`) is what keeps a
   LinkedIn batch from 429ing in the first place: the guest search endpoint is limited
   per IP and measured without a session about **eight pages (~80 jobs) a minute** pass
   before the ninth answers 429. The scraper therefore keeps the session cookies
@@ -137,7 +138,7 @@ Gotchas:
   `Crawler:LinkedInSearchPageDelayMilliseconds` (7000 ms) plus `Paced`'s 0-35 % jitter
   between guest search pages (the wait also applies before a batch's first page, which
   spaces the terms apart since each term is its own scraper instance).
-  `DirectCrawlerSearchProvider` holds ONE `CrawlerHttpSession` per proxy set + user
+  `BoardsCrawlerSearchProvider` holds ONE `CrawlerHttpSession` per proxy set + user
   agent (`HttpFor`), so the cookie jar survives between the batches of a scan. A page
   that still answers 429/403, times out or comes back with no job cards (LinkedIn's
   soft block page) is asked again after `throttleDelaySeconds` × attempt
@@ -152,10 +153,10 @@ Gotchas:
   posting is gone — so the batch must not treat a short search page as the end of the
   results (that is what stopped the `C#` term at 59 jobs); a page that only repeated
   known cards is asked once more before the batch ends. Most board endpoints cap a
-  single search at about 1000 jobs (hence `CrawlerOptions.MaxResultsPerRequest` /
-  `ResultsPerTerm` 1000) and deep pages (10 jobs each through `seeMoreJobPostings`) are
-  the only way past the first 60 per term — proxies remain the only way past the quota
-  entirely.
+  single search at about 1000 jobs and deep pages (10 jobs each through `seeMoreJobPostings`)
+  are the only way past the first 60 per term (`ResultsPerTerm` accepts up to 2000, default
+  1000; `CrawlerOptions.MaxResultsPerRequest` caps one batch ask at 1000) — proxies remain
+  the only way past a board's quota entirely.
   Every batch is completed the moment it arrives (`ScanService.EnrichBatchAsync` +
   `ScoreBatchAsync`), not after the whole search: its LinkedIn job pages are read
   (`EnrichLinkedInAsync`), company logos filled (`CompanyLogoService`), run-on
@@ -238,6 +239,9 @@ Gotchas:
   default browser and routes downloads through a save dialog. Packaged data is
   `%APPDATA%\AgentJob\App_Data`; logs are `%APPDATA%\AgentJob\logs\api.log`.
   Electron 45 downloads its binary via the `postinstall` script (`install-electron`).
+  The desktop app is always rebuilt from the web frontend app (never edited
+  separately): after any web or API change run `npm run dist` so the packaged
+  app carries the current web build.
 - API CORS always allows the Electron origin `app://agentjob` in addition to
   `Cors:Origins`.
 
@@ -247,7 +251,7 @@ Manual apply with autofill:
 
 1. Scan finds listings; each workspace has `SourceOptions` (boards, terms,
    `Description` (free-text "describe the job you want"), location,
-   `ResultsPerTerm` (per term per board, default and max 1000; one batch call
+   `ResultsPerTerm` (per term per board, default 1000, max 2000; one batch call
    fetches the whole term), `HoursOld`, `RemoteOnly`, `EasyApplyOnly`,
    `JobType`, `IndeedCountry`, `MaxDetailsPerRun` (LinkedIn job pages one batch may
    read for logo, description, posting age and applicants, default and maximum 100 — a
@@ -386,10 +390,19 @@ Resume text vs uploaded CV file (privacy boundary — do not break):
   `WorkspaceService.UpdateAsync`: term stats drop and the feed is rescored.
 
 Removed / do not resurrect:
-- Automated application queue UI (`ApplicationsDialog`, `ApplicationBadge`,
-  `ApplicationPanel`, `ApplicationEvidenceView`) and its web API client calls.
-  Backend `/api/applications*`, `/api/listings/{id}/apply`,
-  `/api/application-batches*` endpoints are legacy and unused by the UI.
+- Automated application queue: the UI (`ApplicationsDialog`, `ApplicationBadge`,
+  `ApplicationPanel`, `ApplicationEvidenceView`), the web API client calls, the
+  backend `Features/Applications/ApplicationService.cs`, its endpoints
+  (`/api/applications*`, `/api/application-batches*`,
+  `/api/application-questions/*`, `/api/listings/{id}/apply`) and Telegram
+  (notifications, polling commands, settings and `/api/settings/telegram/test`)
+  as well as backups (`/api/backup*`, `Features/Backups`) are gone. The `ApplicationAttempt` /
+  `ApplicationBatch` / `ApplicationQuestion` tables stay in the DB because the
+  scan still clears them. `HeadlessBrowser`, `BrowserAutomation`, `AtsSkills`,
+  `AtsPlaybooks`, `AtsDetector`, `ApplicationFormMapper`,
+  `FormAutofillDictionary` and `ApplicationAutomationModels` stay: the apply-page
+  lookup, contacts, diagnostics and the extension's `/api/autofill/config` need
+  them.
 - Web cover letter editor in the reader; cover letters are generated from the
   extension ✦ icon (`POST /api/autofill/draft`, `kind: "coverLetter"`).
 - Workspace settings for cover-letter language/tone/notes (fields still exist
@@ -407,11 +420,14 @@ Removed / do not resurrect:
 
 ## Key files
 
-- `Features/Profiles/WorkspaceProfile.cs` — `SearchProfile`, `SourceOptions`,
+- `Features/Workspaces/WorkspaceProfile.cs` — `SearchProfile`, `SourceOptions`,
   `WorkspaceJson` (JSON options; `ReadSourceOptions`).
-- `Features/Profiles/WorkspaceResume.cs` — `WorkspaceResume.ForAi(workspace)` /
+- `Features/Workspaces/WorkspaceService.cs` — workspace CRUD, CV upload, rescoring
+  on save.
+- `Features/Workspaces/WorkspaceResume.cs` — `WorkspaceResume.ForAi(workspace)` /
   `Clean(text)`: the one gate for resume text that reaches an AI model or the
   scorer (reads `Workspace.ResumeText` only, cap 40000 chars).
+- `Features/Workspaces/HardRuleParser.cs` — `SearchProfile.HardRules` text rules.
 - `Features/Scans/ScanService.cs` — scan pipeline, one board per call in small
   batches up to results-per-term, budgets, rate limits.
 - `Features/Listings/ListingService.cs` — feed query (`ListAsync` with
@@ -422,9 +438,11 @@ Removed / do not resurrect:
 - `Features/Autofill/AutofillService.cs` — facts/patterns/synonyms/CV for the
   extension (`/api/autofill/config`, `/api/autofill/resume`).
 - `Features/Scoring/ScoreEngine.cs` — deterministic score + hard rules.
-- `Crawler/` — `CrawlerOptions`, `CrawlerSettings` (editable overrides), `CrawlerModels`,
-  `ProxyPool`, and `Direct/` (LinkedIn, Indeed and XING scrapers, `CrawlerHttpSession`,
-  `DirectCrawlerSearchProvider`).
+- `Features/Crawler/` — `CrawlerOptions`, `CrawlerSettings` (editable overrides),
+  `CrawlerModels`, `CrawlerHttpSession` (`CrawlerHttp.cs`), `BoardStrategy` /
+  `IBoardScraper` (`BoardStrategies.cs`), shared parsing helpers (`BoardModels.cs`),
+  `ProxyPool`, and `Boards/` (LinkedIn, Indeed and XING scrapers,
+  `BoardsCrawlerSearchProvider`).
 - Web: components in `src/AgentJob.Web/src/components/`, stage tabs in
   `src/AgentJob.Web/src/applicationState.ts`, API client in `src/api.ts`,
   dialogs in `src/components/*Dialog.tsx`.
@@ -438,18 +456,20 @@ Removed / do not resurrect:
 
 ## Conventions
 
-- **Web and desktop UI must always stay consistent.** The Electron app embeds
+- **Web and desktop UI must always stay consistent; the desktop app is always
+  updated from the web frontend app.** The Electron app embeds
   the built `AgentJob.Web` renderer and talks to the same API/data. Any UI,
   dialog, settings, or feature change in the web app must work identically in
-  the desktop app (and vice versa); rebuild/reinstall the desktop app after
-  renderer changes and verify both surfaces. Never implement desktop-only UI
-  behavior or fork the React components.
+  the desktop app (and vice versa); after every web or API change run
+  `npm run dist` in `src/AgentJob.Desktop` (rebuilds renderer from the web app,
+  publishes the API, rebuilds the installer) and verify both surfaces. Never
+  implement desktop-only UI behavior or fork the React components.
 - Terse, direct code; no comment noise. Comments explain non-obvious reasons
   (rate limits, workarounds) in plain sentences.
 - Sensitive values: never print API keys from `/api/settings` or DB rows.
 - Extension DOM ids keep the `autojob-*` prefix and storage keys
   (`autojob.workspace`, `aj_*`) are stable — do not rename.
-- `package.json` name is `agentjob-web`; extension manifest version is `1.0.9`
+- `package.json` name is `agentjob-web`; extension manifest version is `1.0.10`
   (bump when content scripts change so users reload it).
 - Settings: AI is OpenAI-compatible (`aiBaseUrl`, `aiModel`, `aiEnabled`);
   candidate facts live in `/api/candidate`, autofill dictionaries in settings.

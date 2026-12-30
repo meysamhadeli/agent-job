@@ -4,7 +4,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
+using AgentJob.Api.Features.Dtos;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Listings;

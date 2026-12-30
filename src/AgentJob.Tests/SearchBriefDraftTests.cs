@@ -1,4 +1,4 @@
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scans;
 
 namespace AgentJob.Tests;

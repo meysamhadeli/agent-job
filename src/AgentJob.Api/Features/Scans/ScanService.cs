@@ -9,11 +9,11 @@ using AgentJob.Api.Features.Assistant;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.CoverLetters;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Notifications;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scoring;
 using AgentJob.Api.Features.Settings;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
+using AgentJob.Api.Features.Dtos;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -27,7 +27,6 @@ public sealed class ScanService(
     ScoreEngine scorer,
     TimeProvider time,
     ILogger<ScanService> logger,
-    TelegramNotifier? telegram = null,
     SettingsService? settings = null,
     IOptions<CrawlerOptions>? crawlerOptions = null,
     AiAssistantService? assistant = null,
@@ -997,17 +996,12 @@ public sealed class ScanService(
                         var outcome = termOutcomes[SearchTermStats.Key(term)];
                         return $"{term}: {outcome.Found} found, {outcome.Strong} strong";
                     })));
-            var topMatches = scoreRun.StrongNewListings
-                .OrderByDescending(l => l.Score)
-                .ThenByDescending(l => l.PostedDate)
-                .ToList();
             // Auto apply is retired: scans only collect and score listings. Applications are filled in the
             // user's own browser through the AgentJob Autofill extension and submitted by the user.
             await db.SaveChangesAsync(cancellationToken);
             logger.LogInformation(
                 "Scan {RunId} finished as {Status} in {Elapsed:0.#} s: {Found} found, {New} new, {Strong} strong, {Requests} requests",
                 runId, run.Status, (time.GetUtcNow() - started).TotalSeconds, found, newListings.Count, scoreRun.StrongNewListings.Count, run.RequestsCount);
-            _ = NotifyScanAsync(workspace, run, profile, topMatches);
             _ = LearnSearchSkillAsync(workspace, profile, options, keywords, terms, termOutcomes, issues, scoreRun.StrongNewListings.Count, found, skillContext);
         }
         catch (OperationCanceledException)
@@ -2361,7 +2355,6 @@ public sealed class ScanService(
             logger.LogError(error, "Could not save failed scan {RunId}", run.Id);
             await MarkRunFinalIfRunningAsync(run.WorkspaceId, run.Id, "failed", run.Error);
         }
-        _ = NotifyScanAsync(workspace, run, WorkspaceJson.ReadProfile(workspace.ProfileJson), []);
     }
 
     /// <summary>
@@ -2391,23 +2384,6 @@ public sealed class ScanService(
         {
             logger.LogError(error, "Could not save stopped scan {RunId}", run.Id);
             await MarkRunFinalIfRunningAsync(run.WorkspaceId, run.Id, "cancelled", null);
-        }
-    }
-
-    private async Task NotifyScanAsync(
-        Workspace workspace,
-        ScanRun run,
-        SearchProfile profile,
-        IReadOnlyList<Listing> strongNewListings)
-    {
-        if (telegram is null) return;
-        try
-        {
-            await telegram.NotifyScanFinishedAsync(workspace, run, profile, strongNewListings, CancellationToken.None);
-        }
-        catch (Exception error)
-        {
-            logger.LogWarning(error, "Could not send the Telegram scan notification for run {RunId}", run.Id);
         }
     }
 

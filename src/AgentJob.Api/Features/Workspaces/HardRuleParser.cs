@@ -1,7 +1,7 @@
 using System.Text.RegularExpressions;
 using AgentJob.Api.Features.Common;
 
-namespace AgentJob.Api.Features.Profiles;
+namespace AgentJob.Api.Features.Workspaces;
 
 /// <summary>One elimination rule and what a listing that never mentions it means.</summary>
 public sealed record HardRule(int N, string Rule, string IfNotStated, IReadOnlyList<string> Keywords);

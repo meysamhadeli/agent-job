@@ -4,7 +4,7 @@ using AgentJob.Api.Data;
 using AgentJob.Api.Features.Applications;
 using AgentJob.Api.Features.Candidate;
 using AgentJob.Api.Features.Common;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Settings;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Playwright;

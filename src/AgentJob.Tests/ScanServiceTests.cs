@@ -1,9 +1,9 @@
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Scoring;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -115,8 +115,8 @@ public class ScanServiceTests : IAsyncLifetime
         var (workspaceId, _) = await SeedWorkspaceAsync();
         var service = CreateService(new FakeProvider());
 
-        var want = await service.DraftDescriptionAsync(workspaceId, new AgentJob.Api.Features.DraftDescriptionRequest());
-        var exclude = await service.DraftDescriptionAsync(workspaceId, new AgentJob.Api.Features.DraftDescriptionRequest(Exclude: true));
+        var want = await service.DraftDescriptionAsync(workspaceId, new AgentJob.Api.Features.Dtos.DraftDescriptionRequest());
+        var exclude = await service.DraftDescriptionAsync(workspaceId, new AgentJob.Api.Features.Dtos.DraftDescriptionRequest(Exclude: true));
 
         Assert.False(want.AiUsed);
         Assert.Contains("C# Developer or .NET Developer", want.Description);

@@ -7,10 +7,11 @@ using AgentJob.Api.Data;
 using AgentJob.Api.Features.Candidate;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Settings;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
+using AgentJob.Api.Features.Dtos;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Assistant;

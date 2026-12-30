@@ -1,13 +1,12 @@
 using AgentJob.Api.Data;
-using AgentJob.Api.Features;
+using AgentJob.Api.Features.Dtos;
 using AgentJob.Api.Features.Applications;
-using AgentJob.Api.Features.Backups;
 using AgentJob.Api.Features.Candidate;
 using AgentJob.Api.Features.Contacts;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Settings;
 using AgentJob.Api.Features.Common;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
@@ -192,38 +191,6 @@ public class NewFeatureTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Backup_version_two_round_trips_candidate_and_answers()
-    {
-        var candidate = new CandidateService(Factory(), _time);
-        await candidate.UpdateAsync(new UpdateCandidateProfileRequest(
-            "Jane", "Example", "jane@example.test", null, null, "Berlin", null, "Germany", null, null, null, null, null, null, null,
-            [new CandidateAnswerDto("work_authorization", "Authorized to work?", "Yes")]));
-
-        var backups = new BackupService(Factory(), _time);
-        var backup = await backups.ExportAsync();
-        Assert.Equal(2, backup.Version);
-        Assert.NotNull(backup.Candidate);
-        Assert.Equal("Jane", backup.Candidate!.FirstName);
-        Assert.Single(backup.Answers!);
-
-        await using (var db = await Factory().CreateDbContextAsync())
-        {
-            db.CandidateProfiles.RemoveRange(db.CandidateProfiles);
-            db.CandidateAnswers.RemoveRange(db.CandidateAnswers);
-            await db.SaveChangesAsync();
-        }
-
-        var result = await backups.RestoreAsync(backup, "replace");
-        var restored = await candidate.GetAsync();
-        Assert.Equal("Jane", restored.FirstName);
-        Assert.Equal("jane@example.test", restored.Email);
-        var answer = Assert.Single(restored.Answers);
-        Assert.Equal("work authorization", answer.Key);
-        Assert.Equal("Yes", answer.Answer);
-        Assert.NotNull(result);
-    }
-
-    [Fact]
     public void Contact_note_uses_listing_company_and_skills()
     {
         var listing = new Listing { Title = "Senior .NET Developer", Company = "Contoso" };
@@ -251,7 +218,6 @@ public class NewFeatureTests : IAsyncLifetime
         Assert.True(defaults.AutoCoverLetter);
 
         var updated = await service.UpdateAsync(new UpdateAppSettingsRequest(
-            null, null, null, null, null,
             "auto", false, false, 3, 4, true, "profiles/chrome",
             true, "https://api.example/v1", "secret", "gpt-test",
             "{\"firstName\":[\"rufname\"]}", "{\"yes\":[\"ja\"]}"));
@@ -268,13 +234,13 @@ public class NewFeatureTests : IAsyncLifetime
         Assert.Contains("ja", updated.AutofillOptionSynonymsJson);
 
         await Assert.ThrowsAsync<ValidationProblemException>(() => service.UpdateAsync(new UpdateAppSettingsRequest(
-            null, null, null, null, null, "bogus", null, null, null, null, null, null, null, null, null, null, null, null)));
+            "bogus", null, null, null, null, null, null, null, null, null, null, null, null)));
         await Assert.ThrowsAsync<ValidationProblemException>(() => service.UpdateAsync(new UpdateAppSettingsRequest(
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
-            "[1,2,3]", null)));
+            null, null, null, null, null, null, null, null, null, null, null, null,
+            "[1,2,3]")));
         await Assert.ThrowsAsync<ValidationProblemException>(() => service.UpdateAsync(new UpdateAppSettingsRequest(
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
-            "{not json", null)));
+            null, null, null, null, null, null, null, null, null, null, null, null,
+            "{not json")));
     }
 
     [Fact]
@@ -298,7 +264,7 @@ public class NewFeatureTests : IAsyncLifetime
             LinkedInSearchPageDelayMilliseconds = 4000,
         };
         var updated = await service.UpdateAsync(new UpdateAppSettingsRequest(
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, wanted));
+            null, null, null, null, null, null, null, null, null, null, null, null, null, wanted));
         Assert.Equal(10, updated.Crawler.LinkedInResultsPerRequest);
         Assert.Equal(10, updated.Crawler.RateLimitRetryCount);
         Assert.Equal(45, updated.Crawler.RateLimitRetryDelaySeconds);
@@ -312,7 +278,7 @@ public class NewFeatureTests : IAsyncLifetime
 
         // Proxies live in the general settings' Proxy tab, cleaned and applied live.
         var proxied = await service.UpdateAsync(new UpdateAppSettingsRequest(
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null, null, null, null, null, null, null,
             null, true, [" http://proxy.example:8080 ", " "]));
         Assert.True(proxied.ProxyEnabled);
         Assert.Equal(["http://proxy.example:8080"], proxied.Proxies);

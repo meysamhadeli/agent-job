@@ -1,7 +1,7 @@
 using System.Text;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Candidate;

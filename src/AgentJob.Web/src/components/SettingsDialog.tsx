@@ -179,7 +179,7 @@ export default function SettingsDialog({ workspaceId, onClose, onOpenAssistant }
                   onChange={(event) => update('aiApiKey', event.target.value)}
                   autoComplete="off"
                 />
-                <span className="hint">Stored locally and not included in backups. Optional for local endpoints.</span>
+                <span className="hint">Stored locally in the database. Optional for local endpoints.</span>
               </div>
               <span className="hint">
                 Test connection saves these settings and sends one small request to the selected model so you can confirm

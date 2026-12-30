@@ -1,7 +1,7 @@
 using System.Net;
 using Microsoft.Extensions.Logging;
 
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>
 /// Keeps the configured proxy list usable. A proxy list goes stale quickly and the LinkedIn

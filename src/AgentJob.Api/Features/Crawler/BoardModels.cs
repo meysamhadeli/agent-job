@@ -4,7 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Features.Listings;
 
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>What one board scraper collected: the jobs plus its error and warning messages.</summary>
 public sealed record BoardScrapeResult(List<CrawlerJob> Jobs, List<string> Warnings, string? Error = null);

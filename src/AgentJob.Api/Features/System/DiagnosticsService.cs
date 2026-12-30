@@ -20,7 +20,6 @@ public sealed record DiagnosticsDto(
     string? BrowserError,
     string BrowserProfileDirectory,
     bool AiConfigured,
-    bool TelegramConfigured,
     DateTimeOffset CheckedAt);
 
 public sealed class DiagnosticsService(
@@ -60,7 +59,6 @@ public sealed class DiagnosticsService(
             browser.LastError,
             profileDirectory,
             current.AiEnabled && !string.IsNullOrWhiteSpace(current.AiBaseUrl) && !string.IsNullOrWhiteSpace(current.AiModel),
-            current.TelegramEnabled && !string.IsNullOrWhiteSpace(current.TelegramBotToken) && !string.IsNullOrWhiteSpace(current.TelegramChatId),
             time.GetUtcNow());
     }
 

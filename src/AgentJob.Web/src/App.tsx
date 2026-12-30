@@ -868,7 +868,7 @@ export default function App() {
                 <span className="step-num">3</span>
                 <div>
                   <h2>Read, shortlist, track</h2>
-                  <p>Open the full posting, keep notes, star the good ones, follow the To apply, Applied and Rejected stages, then let the extension fill the form (and AI-write any cover letter the posting asks for) before you submit. Export or back up anytime.</p>
+                  <p>Open the full posting, star the good ones, follow the To apply, Applied and Rejected stages, then let the extension fill the form (and AI-write any cover letter the posting asks for) before you submit.</p>
                 </div>
               </li>
             </ol>

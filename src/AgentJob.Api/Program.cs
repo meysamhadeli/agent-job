@@ -4,18 +4,16 @@ using AgentJob.Api.Endpoints;
 using AgentJob.Api.Features.Applications;
 using AgentJob.Api.Features.Assistant;
 using AgentJob.Api.Features.Autofill;
-using AgentJob.Api.Features.Backups;
 using AgentJob.Api.Features.Candidate;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Contacts;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Notifications;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Scoring;
 using AgentJob.Api.Features.Settings;
 using AgentJob.Api.Features.System;
 using AgentJob.Api.Features.Workspaces;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -69,10 +67,10 @@ builder.Services.AddSingleton<ScoreEngine>();
 builder.Services.AddSingleton<ProxyPool>();
 // Scans scrape LinkedIn, Indeed and Xing directly inside the API.
 builder.Services.AddSingleton<ICrawlerSearchProvider>(services =>
-    new DirectCrawlerSearchProvider(
+    new BoardsCrawlerSearchProvider(
         services.GetRequiredService<IOptions<CrawlerOptions>>(),
         services.GetRequiredService<ProxyPool>(),
-        services.GetRequiredService<ILogger<DirectCrawlerSearchProvider>>(),
+        services.GetRequiredService<ILogger<BoardsCrawlerSearchProvider>>(),
         services.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<HeadlessBrowser>();
 builder.Services.AddSingleton<LinkedInPageBrowser>();
@@ -84,10 +82,8 @@ builder.Services.AddSingleton<CompanyLogoService>();
 builder.Services.AddSingleton<ApplyUrlResolver>();
 builder.Services.AddSingleton<LivenessService>();
 builder.Services.AddSingleton<SettingsService>();
-builder.Services.AddSingleton<TelegramNotifier>();
 builder.Services.AddSingleton<BrowserAutomation>();
 builder.Services.AddSingleton<CandidateService>();
-builder.Services.AddSingleton<ApplicationService>();
 builder.Services.AddSingleton<ContactService>();
 builder.Services.AddSingleton<AiAssistantService>();
 builder.Services.AddSingleton<AutofillService>();
@@ -95,9 +91,7 @@ builder.Services.AddSingleton<DiagnosticsService>();
 builder.Services.AddSingleton<ScanService>();
 builder.Services.AddSingleton<WorkspaceService>();
 builder.Services.AddSingleton<ListingService>();
-builder.Services.AddSingleton<BackupService>();
 builder.Services.AddHostedService<ScanScheduler>();
-builder.Services.AddHostedService<TelegramPollingService>();
 builder.Services.AddOpenApi();
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
@@ -131,7 +125,6 @@ await using (var db = await app.Services.GetRequiredService<IDbContextFactory<Ag
     var proxySettings = await SettingsService.ReadProxySettingsAsync(db);
     crawlerStore.ApplyProxies(proxySettings.Enabled, proxySettings.Proxies);
 }
-await app.Services.GetRequiredService<ApplicationService>().RecoverInterruptedAsync();
 var browserAutomation = app.Services.GetRequiredService<BrowserAutomation>();
 app.Lifetime.ApplicationStopping.Register(() =>
 {

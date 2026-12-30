@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Features.Listings;
 
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>
 /// Direct Xing scraper: the public job search page (20 cards per page, <c>page=N</c> paging) and

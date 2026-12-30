@@ -554,10 +554,6 @@
     };
   }
 
-  function optionLabelFor(input) {
-    return optionRecord(input).label;
-  }
-
   // ---------------------------------------------------------------- discovery
 
   function discoverFields() {

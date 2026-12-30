@@ -1,6 +1,6 @@
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;

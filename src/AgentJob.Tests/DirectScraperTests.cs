@@ -1,5 +1,5 @@
 using System.Text.Json;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -878,10 +878,10 @@ public class DirectScraperTests
             request.Url.Contains("apis.indeed.com")
                 ? new CrawlerHttpResult(200, indeedJson)
                 : new CrawlerHttpResult(200, LinkedInPage));
-        var provider = new DirectCrawlerSearchProvider(
+        var provider = new BoardsCrawlerSearchProvider(
             Options.Create(FastPacing),
             null,
-            NullLogger<DirectCrawlerSearchProvider>.Instance,
+            NullLogger<BoardsCrawlerSearchProvider>.Instance,
             new FixedTimeProvider(Now),
             (_, _) => http);
 
@@ -918,10 +918,10 @@ public class DirectScraperTests
     public async Task Direct_provider_maps_site_errors_and_warnings()
     {
         var http = new FakeHttp(_ => new CrawlerHttpResult(429, ""));
-        var provider = new DirectCrawlerSearchProvider(
+        var provider = new BoardsCrawlerSearchProvider(
             Options.Create(FastPacing),
             null,
-            NullLogger<DirectCrawlerSearchProvider>.Instance,
+            NullLogger<BoardsCrawlerSearchProvider>.Instance,
             new FixedTimeProvider(Now),
             (_, _) => http);
 
@@ -943,10 +943,10 @@ public class DirectScraperTests
     public async Task Direct_provider_reports_proxy_errors_for_readable_board_error()
     {
         var http = new FakeHttp(_ => new CrawlerHttpResult(0, "", "ProxyError: Unable to connect to proxy http://dead.local:8080: connection refused"));
-        var provider = new DirectCrawlerSearchProvider(
+        var provider = new BoardsCrawlerSearchProvider(
             Options.Create(FastPacing),
             null,
-            NullLogger<DirectCrawlerSearchProvider>.Instance,
+            NullLogger<BoardsCrawlerSearchProvider>.Instance,
             new FixedTimeProvider(Now),
             (_, _) => http);
 
@@ -1015,12 +1015,12 @@ public class DirectScraperTests
     {
         // Each board keeps its own cookie jar and connection pool: LinkedIn/Indeed/Xing
         // never share session cookies, while the batches of one board reuse its session.
-        var provider = new DirectCrawlerSearchProvider(
+        var provider = new BoardsCrawlerSearchProvider(
             Options.Create(FastPacing),
             null,
-            NullLogger<DirectCrawlerSearchProvider>.Instance,
+            NullLogger<BoardsCrawlerSearchProvider>.Instance,
             new FixedTimeProvider(Now));
-        var method = typeof(DirectCrawlerSearchProvider).GetMethod(
+        var method = typeof(BoardsCrawlerSearchProvider).GetMethod(
             "HttpFor",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         string[] none = [];

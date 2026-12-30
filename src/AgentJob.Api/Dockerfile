@@ -1,9 +1,17 @@
+# syntax=docker/dockerfile:1
+
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
+
+# Restore in its own layer against only the project file, so editing code does not
+# re-download packages; the BuildKit mount keeps the NuGet cache across builds.
 COPY AgentJob.Api/AgentJob.Api.csproj AgentJob.Api/
-RUN dotnet restore AgentJob.Api/AgentJob.Api.csproj
+RUN --mount=type=cache,target=/root/.nuget/packages \
+    dotnet restore AgentJob.Api/AgentJob.Api.csproj
+
 COPY AgentJob.Api/ AgentJob.Api/
-RUN dotnet publish AgentJob.Api/AgentJob.Api.csproj -c Release -o /app/publish --no-restore /p:UseAppHost=false
+RUN --mount=type=cache,target=/root/.nuget/packages \
+    dotnet publish AgentJob.Api/AgentJob.Api.csproj -c Release -o /app/publish --no-restore /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
@@ -19,9 +27,5 @@ ENV ASPNETCORE_URLS=http://+:5229 \
     Storage__DatabasePath=App_Data/autojob.db \
     DOTNET_CLI_TELEMETRY_OPTOUT=1
 
-COPY AgentJob.Api/docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh
-
 EXPOSE 5229
-
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
+ENTRYPOINT ["dotnet", "AgentJob.Api.dll"]

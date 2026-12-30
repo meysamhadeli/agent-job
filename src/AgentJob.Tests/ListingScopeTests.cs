@@ -1,12 +1,11 @@
 using AgentJob.Api.Data;
-using AgentJob.Api.Features;
+using AgentJob.Api.Features.Dtos;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Scoring;
-using AgentJob.Api.Features.Workspaces;
-using AgentJob.Api.Crawler;
+using AgentJob.Api.Features.Crawler;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;

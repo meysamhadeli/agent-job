@@ -1,8 +1,7 @@
 using AgentJob.Api.Data;
-using AgentJob.Api.Features;
-using AgentJob.Api.Features.Backups;
+using AgentJob.Api.Features.Dtos;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
@@ -205,46 +204,5 @@ public class FeatureServiceTests : IAsyncLifetime
         var pdf = await service.CoverLetterPdfAsync(listingId);
         Assert.StartsWith("%PDF-1.4", System.Text.Encoding.ASCII.GetString(pdf.Content, 0, 8));
         Assert.Contains("cover-letter", pdf.FileName);
-    }
-
-    [Fact]
-    public async Task Backup_export_and_replace_restore_round_trip()
-    {
-        var (_, listingId) = await SeedAsync();
-        var service = new BackupService(Factory(), _time);
-
-        var backup = await service.ExportAsync();
-        Assert.Equal(2, backup.Version);
-        var workspace = Assert.Single(backup.Workspaces);
-        var exported = Assert.Single(workspace.Listings);
-        Assert.Equal("Existing letter", exported.CoverLetter);
-        Assert.Equal("shortlisted", exported.Status);
-
-        var restored = await service.RestoreAsync(backup, "replace");
-        Assert.Equal(1, restored.Workspaces);
-        Assert.Equal(1, restored.Listings);
-
-        await using var db = await Factory().CreateDbContextAsync();
-        var listing = await db.Listings.SingleAsync();
-        Assert.NotEqual(listingId, listing.Id);
-        Assert.Equal("Existing letter", listing.CoverLetter);
-        Assert.Equal("shortlisted", listing.Status);
-        var restoredWorkspace = await db.Workspaces.SingleAsync();
-        Assert.Contains("C#", restoredWorkspace.CvText);
-    }
-
-    [Fact]
-    public async Task Merge_restore_does_not_duplicate_existing_listings()
-    {
-        await SeedAsync();
-        var service = new BackupService(Factory(), _time);
-        var backup = await service.ExportAsync();
-
-        var merged = await service.RestoreAsync(backup, "merge");
-
-        Assert.Equal(0, merged.Workspaces);
-        Assert.Equal(0, merged.Listings);
-        await using var db = await Factory().CreateDbContextAsync();
-        Assert.Equal(1, await db.Listings.CountAsync());
     }
 }

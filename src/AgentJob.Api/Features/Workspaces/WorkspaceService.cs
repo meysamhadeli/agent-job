@@ -2,9 +2,9 @@ using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Cv;
 using AgentJob.Api.Features.Listings;
-using AgentJob.Api.Features.Profiles;
 using AgentJob.Api.Features.Scans;
 using AgentJob.Api.Features.Scoring;
+using AgentJob.Api.Features.Dtos;
 using Microsoft.EntityFrameworkCore;
 
 namespace AgentJob.Api.Features.Workspaces;

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "agent-job Autofill",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Fills job application forms from your agent-job candidate profile. Runs in your own browser, never submits forms, never stores passwords.",
   "permissions": ["storage", "activeTab"],
   "host_permissions": [

@@ -51,7 +51,6 @@ public sealed class BrowserAutomation(
     private IPlaywright? _playwright;
     private IBrowserContext? _context;
     private bool _contextClosed;
-    private bool? _headless;
 
     public string? LastError { get; private set; }
     public string? ProfileDirectory { get; private set; }
@@ -140,7 +139,6 @@ public sealed class BrowserAutomation(
                     : Path.Combine(paths.DataDirectory, current.ChromeProfilePath));
             Directory.CreateDirectory(profileDirectory);
             ProfileDirectory = profileDirectory;
-            _headless = current.BrowserHeadless;
             ClearRestoreSession(profileDirectory);
 
             var bundled = FindChromiumExecutable();
@@ -467,8 +465,6 @@ public sealed class BrowserAutomation(
             _gate.Release();
         }
     }
-
-    public bool IsHeadlessConfigured => _headless ?? false;
 
     public async ValueTask DisposeAsync()
     {

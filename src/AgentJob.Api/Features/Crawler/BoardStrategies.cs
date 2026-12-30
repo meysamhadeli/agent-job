@@ -1,4 +1,4 @@
-namespace AgentJob.Api.Crawler;
+namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>One board's search scraper: every board speaks its own API and maps its own record.</summary>
 public interface IBoardScraper

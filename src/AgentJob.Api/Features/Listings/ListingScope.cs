@@ -1,5 +1,5 @@
 using AgentJob.Api.Data;
-using AgentJob.Api.Features.Profiles;
+using AgentJob.Api.Features.Workspaces;
 
 namespace AgentJob.Api.Features.Listings;
 
