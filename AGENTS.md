@@ -132,8 +132,8 @@ Gotchas:
   on a residential IP). Proxies are optional and set in **Settings → Proxy** (the app
   always bypasses the OS proxy): when enabled, each search leaves through the next
   proxy address.
-  A term is crawled in **small batches** (`Crawler:JobsPerBatch`, 10 = one
-  search-page read on every board), and
+  A term is crawled in **small batches** (`SourceOptions.JobsPerBatch`, 10 = one
+  search-page read on every board; a workspace setting), and
   `ScanService` keeps paging the same term up to its `SourceOptions.ResultsPerTerm`
   target (1000). Every batch is written to the feed right after it returns, so the desk
   fills while the scan still runs (the web UI polls `getWorkspace` + `listListings`
@@ -162,8 +162,9 @@ Gotchas:
   that delivered nothing (`BackOffBoardCooldown`: `RateLimitCooldownMinutes` x 2^(pass-1),
   cap 15 min; LinkedIn's 429 clears within about a minute, the number the jobspy project
   documents) so a real penalty on the exit address is not poked every minute — the report
-  then suggests a proxy in Settings → Proxy. Only `RateLimitRetryCount` 0 (or the user's
-  Skip) leaves a board alone for the run, and the cooldown is written down for the next
+  then suggests a proxy in Settings → Proxy. Only a backend
+  `Crawler:RateLimitRetryCount` of 0 (or the user's Skip) leaves a board alone for the run, and
+  the cooldown is written down for the next
   scan. A cooldown saved by an earlier scan is **waited out** by the next scan's first batch
   (the desk can cut it short with Retry now / Skip) instead of dropping the board for the
   whole run, so a scan never comes back empty just because the previous one ended on a 429.
@@ -303,23 +304,23 @@ Gotchas:
   company_num_employees, company_revenue, company_description, skills,
   experience_range, company_rating, company_reviews_count, vacancy_count,
   work_from_home_type`) is fully mapped by `CrawlerJob`.
-  The Settings dialog's **Job crawler** tab (`SettingsDialog.tsx` →
-  `CrawlerPanel.tsx`) holds the crawler controls — jobs per batch (`JobsPerBatch`,
-  board neutral), rate-limit retries, board cooldown and the LinkedIn job-page budget —
-  with "Use recommended defaults"
-  (`CrawlerDefaults` from appsettings). The LinkedIn gap between search pages
-  (`Crawler:LinkedInSearchPageDelayMilliseconds`) and the first pause after a 429
-  (`Crawler:RateLimitRetryDelaySeconds`, 30 s, doubling per retry) are backend-only
-  tuning in appsettings and are not editable in the desk. The workspace dialog's "Where to search"
-  section holds the job boards, "Posted within" and "Results per term"; the
+  The Settings dialog has **no Job crawler tab** any more. The batch size is a
+  workspace setting: the workspace dialog's "Where to search" section holds the job boards,
+  "Posted within", "Results per scan" (`#ws-results-per-term`) and "Jobs per batch"
+  (`#ws-jobs-per-batch`, 10–100 but never more than "Results per scan") share one row; the
   "Easy apply only" toggle (`#ws-easy-apply`, "Easy apply" row) sits at the end of the
   "What fits" section; job type and remote
   only still travel in `SourceOptions`/`WorkspacePayload` but are not edited in the
-  dialog (defaults: 1000, any type, off). Overrides live in the `CrawlerSettings` app-setting row
-  (`CrawlerSettingsStore` / `LiveCrawlerOptions`); `IOptions<CrawlerOptions>` resolves
-  to the live store, so a saved change applies to the next scan. `SettingsService`
-  exposes the DTOs as `crawler` / `crawlerDefaults`, and `/api/health` reports the
-  crawler under `crawler`.
+  dialog (defaults: 1000, any type, off). Everything else about the crawler is backend-only
+  tuning in appsettings.json's `Crawler` section: the retry count
+  (`Crawler:RateLimitRetryCount`, 3), the LinkedIn gap between search pages
+  (`LinkedInSearchPageDelayMilliseconds`), the first pause after a 429
+  (`RateLimitRetryDelaySeconds`, 30 s, doubling per retry), the board cooldown and the
+  LinkedIn job-page budget — none of them is editable in the desk. `CrawlerSettingsStore` /
+  `LiveCrawlerOptions` still exist for the cooldown/budget overrides and `IOptions<CrawlerOptions>`
+  resolves to the live store, so a saved change applies to the next scan. `SettingsService`
+  exposes the DTOs as `crawler` / `crawlerDefaults` (four tuning numbers only), and `/api/health`
+  reports the crawler under `crawler`.
 - Desktop shell (`electron/main.cjs`): serves the built renderer over
   `app://agentjob`, spawns the API (`AgentJob.Api.exe` when packaged,
   `dotnet run` in dev) on `http://localhost:5229`, passes the API URL to the
@@ -342,7 +343,9 @@ Manual apply with autofill:
    `ResultsPerTerm` (the **cap of the desk**: the scan keeps at most that many
    listings, default 1000, max 2000; every keyword is still searched for up to
    that many — keywords are alternatives, so two of them can overshoot — and the
-   batch that crosses the limit is trimmed, `ScanService` `resultsLimit` /
+   search stops as soon as the limit is reached; the feed is trimmed **after** the
+   duplicate merge, so the cap counts distinct roles (trimming before the merge left
+   the desk short of the configured number), `ScanService` `resultsLimit` /
    `droppedOverLimit`, reported as "N listings were not kept: the scan reached the
    limit of M results."; the dialog labels it "Results per scan"),
    `HoursOld`, `RemoteOnly`, `EasyApplyOnly`,
@@ -388,17 +391,20 @@ Manual apply with autofill:
    same `suggest-terms` endpoint with `exclude: true` returns AI + planner exclusion
    keywords via `AiAssistantService.SuggestExcludeKeywordsAsync`.
    Scoring (`ScoreEngine`) builds the "Match skills" box from weighted lines: **Title match**
-   (25, target roles), **Job skills** (30, the skills the posting asks for matched against the
-   profile skills and the pasted resume text — the note names the needed skills, how many only
-   come from the resume text and which profile skills the ad does not ask for), **Search keywords**
-   (20, matched against the job title at
-   full weight and the posting text at 0.8 only — company and location never count), **Seniority**
-   (10, scored but not shown as a bar: `DtoMapper.MapScoreLines` drops the `seniority` line; it
-   runs only when the profile sets one, otherwise `WorkspaceResume.SuggestSeniority` reads the
-   level from the pasted resume text) and **Salary**
-   (10, only with a minimum). Profile skills are the core of the Job skills line; skills that only the
-   resume text names are a bonus capped at a quarter of the profile weight
-   (`ResumeSkillBonusShare`), so a long resume never dilutes a focused profile. Exclusion keywords
+   (25, target roles), **Job skills** (30, the **share of the job's asks the candidate covers**:
+   every skill the posting text names counts once — the candidate skills that appear in the title
+   or text, plus the asks `CvTextExtractor.SuggestSkills` finds in the posting text that the
+   candidate does not cover (`CoversSkill`: "SQL" covers "SQL Server", ".NET" does not cover
+   "ASP.NET Core") — so the note reads "Job needs …; you have all of them" or "…; missing: …",
+   and a profile skill the ad never asks for costs nothing; the title is left out of the
+   missing-scan because a term that only names the role is what Title match scores), **Search
+   keywords** (20, the share of the active keywords the posting mentions — the bar counts found
+   keywords only, the note says how many sat in the title and how many only in the posting text —
+   company and location never count), **Seniority**
+   (10, shown like every other line so the points add up to the ring; it runs only when the
+   profile sets one, otherwise `WorkspaceResume.SuggestSeniority` reads the level from the pasted
+   resume text) and **Salary** (10, only with a minimum). Profile skills and the skills only the
+   pasted resume text names count the same on the Job skills line. Exclusion keywords
    from both exclude boxes share one list; seniority words (`junior`, `intern`, `werkstudent`, …)
    only drop a listing whose title or job level carries them, so senior ads that mention mentoring
    juniors stay. Seniority is detected from the job level or the job title (never the posting body,

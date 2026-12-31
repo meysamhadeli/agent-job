@@ -4,7 +4,6 @@ import { errorMessage } from '../format';
 import { CloseIcon } from '../icons';
 import type { AppSettings } from '../types';
 import CandidatePanel from './CandidatePanel';
-import CrawlerPanel from './CrawlerPanel';
 import ProxyPanel from './ProxyPanel';
 
 interface Props {
@@ -13,12 +12,11 @@ interface Props {
   onOpenAssistant: () => void;
 }
 
-type SettingsTab = 'candidate' | 'assistant' | 'crawler' | 'proxy';
+type SettingsTab = 'candidate' | 'assistant' | 'proxy';
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'candidate', label: 'Candidate facts' },
   { id: 'assistant', label: 'AI assistant' },
-  { id: 'crawler', label: 'Job crawler' },
   { id: 'proxy', label: 'Proxy' },
 ];
 
@@ -107,7 +105,7 @@ export default function SettingsDialog({ workspaceId, onClose, onOpenAssistant }
           <div>
             <h2 id="settings-dialog-title">Settings</h2>
             <p>
-              AI assistant, job crawler and local data. Resume and cover letter preferences live in each
+              AI assistant and local data. Resume, cover letter and scan preferences live in each
               workspace's settings.
             </p>
           </div>
@@ -202,15 +200,6 @@ export default function SettingsDialog({ workspaceId, onClose, onOpenAssistant }
                 </button>
               </div>
             </form>
-          )}
-
-          {settings && tab === 'crawler' && (
-            <CrawlerPanel
-              settings={settings}
-              saving={saving}
-              onChange={(crawler) => update('crawler', crawler)}
-              onSave={(event) => void saveSettings(event)}
-            />
           )}
 
           {settings && tab === 'proxy' && (

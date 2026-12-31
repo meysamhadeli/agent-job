@@ -57,9 +57,6 @@ public sealed class ScoreEngine
     private const int KeywordWeight = 20;
     private const int SeniorityWeight = 10;
     private const int SalaryWeight = 10;
-    private const double ResumeSkillWeight = 0.75;
-    /// <summary>Resume-only skills can top the skills line up by at most this share of the profile skills.</summary>
-    private const double ResumeSkillBonusShare = 0.25;
 
     private static readonly HashSet<string> GenericRoleTokens = new(StringComparer.Ordinal)
     {
@@ -105,7 +102,8 @@ public sealed class ScoreEngine
         var title = Bag(listing.Title);
         // Title and posting text are what the fit is measured against; company and location only
         // count for the exclusion check below so a city or employer name never looks like a match.
-        var description = Bag(string.Join(' ', listing.Description, listing.Skills));
+        var descriptionText = string.Join(' ', listing.Description, listing.Skills);
+        var description = Bag(descriptionText);
         var posting = Bag(string.Join(' ', listing.Title, listing.Description, listing.Skills));
         var text = Bag(string.Join(' ', listing.Title, listing.Company, listing.Location, listing.Description, listing.Skills));
         var titleAndLevel = Bag(string.Join(' ', listing.Title, listing.JobLevel));
@@ -144,53 +142,52 @@ public sealed class ScoreEngine
         var skills = EffectiveSkills(profile, context, out var resumeOnly);
         if (skills.Count > 0)
         {
-            // Profile skills are the core of the fit and count at full weight. Skills that only the
-            // resume text names are a bonus: their matched weight can add at most a quarter of the
-            // profile weight, so a long resume never dilutes a focused profile with 20 extra skills.
-            var profileCount = skills.Count - resumeOnly.Count;
-            var matched = new List<string>();
+            // The line measures coverage of the job's asks: every skill the posting names counts
+            // once (profile skills, skills only the resume text names, plus the skills the shared
+            // vocabulary finds in the posting) and the ratio is the share of them the candidate
+            // covers. A profile skill the ad does not ask for costs nothing, so the number never
+            // reads 30 / 30 while a needed skill is missing, nor 6 / 30 for an ad that asks for
+            // C# when the candidate lists C#.
+            var resumeSet = new HashSet<string>(resumeOnly, StringComparer.OrdinalIgnoreCase);
             var matchedProfileSkills = new List<string>();
             var matchedResumeSkills = new List<string>();
-            var profileWeight = 0.0;
-            var matchedProfile = 0.0;
-            var matchedResume = 0.0;
-            var resumeWeight = 0.0;
-            for (var i = 0; i < skills.Count; i++)
+            foreach (var skill in skills)
             {
-                var fromResumeSkill = i >= profileCount;
-                var weight = fromResumeSkill ? ResumeSkillWeight : 1.0;
-                if (fromResumeSkill) resumeWeight += weight;
-                else profileWeight += weight;
-                if (!MatchesPhrase(posting, skills[i])) continue;
-                matched.Add(skills[i]);
-                if (fromResumeSkill)
-                {
-                    matchedResume += weight;
-                    matchedResumeSkills.Add(skills[i]);
-                }
-                else
-                {
-                    matchedProfile += weight;
-                    matchedProfileSkills.Add(skills[i]);
-                }
+                if (!MatchesPhrase(posting, skill)) continue;
+                if (resumeSet.Contains(skill)) matchedResumeSkills.Add(skill);
+                else matchedProfileSkills.Add(skill);
             }
-            double ratio;
-            if (profileWeight > 0)
-                ratio = Math.Round(Math.Min(1.0, (matchedProfile + Math.Min(matchedResume, profileWeight * ResumeSkillBonusShare)) / profileWeight), 4);
-            else
-                ratio = resumeWeight <= 0 ? 0 : Math.Round(matchedResume / resumeWeight, 4);
-            // "Missing" means the job does not ask for that profile skill; resume-only skills are a bonus.
-            var missing = skills.Take(profileCount).Except(matchedProfileSkills, StringComparer.OrdinalIgnoreCase).Take(5).ToList();
+            // Skills the posting text asks for that the candidate does not list at all. The title is
+            // left out on purpose: a term that only names the role is what Title match scores.
+            var missing = new List<string>();
+            foreach (var skill in CvTextExtractor.SuggestSkills(descriptionText))
+            {
+                if (skills.Any(known => CoversSkill(known, skill))) continue;
+                if (missing.Contains(skill, StringComparer.OrdinalIgnoreCase)) continue;
+                missing.Add(skill);
+            }
+            var matched = matchedProfileSkills.Concat(matchedResumeSkills).ToList();
+            var asked = matched.Count + missing.Count;
+            var ratio = asked == 0 ? 0 : Math.Round((double)matched.Count / asked, 4);
             // The line reads from the job's side: the skills the posting asks for, matched against the
             // skills of the pasted resume text (profile skills plus the ones only the resume names).
             // Profile skills come first so the resume-only tail is what gets cut off when long.
-            var shown = matchedProfileSkills.Concat(matchedResumeSkills).Take(6).ToList();
+            var shown = matched.Take(6).ToList();
             var resumeShown = shown.Count(skill => matchedResumeSkills.Contains(skill, StringComparer.OrdinalIgnoreCase));
-            var note = matched.Count == 0
-                ? "The job asks for none of the skills in your resume text"
-                : $"Job needs {string.Join(", ", shown)}" +
-                  (resumeShown > 0 ? $" ({resumeShown} from the resume text)" : "") +
-                  (missing.Count > 0 ? $"; not asked for: {string.Join(", ", missing)}" : "");
+            string note;
+            if (matched.Count == 0)
+            {
+                note = "The job asks for none of the skills in your resume text";
+                if (missing.Count > 0) note += $"; it needs {string.Join(", ", missing.Take(5))}";
+            }
+            else
+            {
+                note = $"Job needs {string.Join(", ", shown)}" +
+                       (resumeShown > 0 ? $" ({resumeShown} from the resume text)" : "") +
+                       (missing.Count > 0
+                           ? $"; missing: {string.Join(", ", missing.Take(5))}"
+                           : "; you have all of them");
+            }
             lines.Add(new ScoreLine("skills", "Job skills", SkillWeight, ratio, note));
             weighted += SkillWeight * ratio;
             weights += SkillWeight;
@@ -204,14 +201,14 @@ public sealed class ScoreEngine
                 var matched = new List<string>();
                 var inTitle = 0;
                 var inDescription = 0;
-                var sum = 0.0;
                 foreach (var keyword in cleaned)
                 {
-                    // A keyword in the job title counts fully; one only in the posting text counts less.
-                    if (MatchesPhrase(title, keyword)) { sum += 1.0; inTitle++; matched.Add(keyword); }
-                    else if (MatchesPhrase(description, keyword)) { sum += 0.8; inDescription++; matched.Add(keyword); }
+                    // A found keyword counts as one; where it appears (title or posting text) is
+                    // reported in the note, so "2 of 2 found" reads as 20 / 20 on the bar as well.
+                    if (MatchesPhrase(title, keyword)) { inTitle++; matched.Add(keyword); }
+                    else if (MatchesPhrase(description, keyword)) { inDescription++; matched.Add(keyword); }
                 }
-                var ratio = Math.Round(sum / cleaned.Count, 4);
+                var ratio = Math.Round((double)matched.Count / cleaned.Count, 4);
                 var missing = cleaned.Where(keyword => !matched.Contains(keyword, StringComparer.OrdinalIgnoreCase)).Take(5).ToList();
                 var note = matched.Count == 0
                     ? "None of the search keywords found in the title or description"
@@ -599,6 +596,21 @@ public sealed class ScoreEngine
     {
         var needle = Tokens(phrase);
         return needle.Count > 0 && needle.Any(haystack.Matches);
+    }
+
+    /// <summary>
+    /// True when a candidate skill already covers a skill the vocabulary found in the posting:
+    /// "SQL" covers "SQL Server" and "Azure DevOps" covers "Azure", while ".NET" does not cover
+    /// "ASP.NET Core".
+    /// </summary>
+    private static bool CoversSkill(string known, string asked)
+    {
+        var covered = (known ?? "").Trim();
+        var wanted = (asked ?? "").Trim();
+        if (covered.Length == 0 || wanted.Length == 0) return false;
+        if (string.Equals(covered, wanted, StringComparison.OrdinalIgnoreCase)) return true;
+        return wanted.StartsWith(covered + " ", StringComparison.OrdinalIgnoreCase)
+            || covered.StartsWith(wanted + " ", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string Stem(string token)

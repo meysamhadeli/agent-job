@@ -58,7 +58,8 @@ public class ScanServiceTests : IAsyncLifetime
         int maxDetails = 40,
         List<string>? exclude = null,
         int resultsPerTerm = 25,
-        List<string>? boards = null)
+        List<string>? boards = null,
+        int jobsPerBatch = CrawlerOptions.DefaultBatchSize)
     {
         var profile = new SearchProfile
         {
@@ -74,6 +75,7 @@ public class ScanServiceTests : IAsyncLifetime
             Terms = terms ?? ["C#"],
             Location = "Germany",
             ResultsPerTerm = resultsPerTerm,
+            JobsPerBatch = jobsPerBatch,
             FetchDescriptions = true,
             MaxDetailsPerRun = maxDetails,
         }.Normalized();
@@ -454,7 +456,7 @@ public class ScanServiceTests : IAsyncLifetime
     {
         // Indeed has no rate limit: its failure is reported at once instead of burning the retry
         // pauses (30 s + 60 s) the LinkedIn strategy sleeps through.
-        var (workspaceId, runId) = await SeedWorkspaceAsync(boards: ["indeed"]);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(boards: ["indeed"], jobsPerBatch: 50);
         var provider = new FakeProvider
         {
             SearchHandler = _ => new CrawlerSearchResponse(
@@ -465,7 +467,7 @@ public class ScanServiceTests : IAsyncLifetime
                 []),
         };
         // One batch covers the whole term, so the run is a single board call.
-        var options = new CrawlerOptions { JobsPerBatch = 50, RateLimitRetryCount = 2, RateLimitRetryDelaySeconds = 30 };
+        var options = new CrawlerOptions { RateLimitRetryCount = 2, RateLimitRetryDelaySeconds = 30 };
 
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
@@ -584,7 +586,7 @@ public class ScanServiceTests : IAsyncLifetime
     [Fact]
     public async Task ExecuteRun_completes_and_scores_each_batch_as_it_arrives()
     {
-        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 25, resultsPerTerm: 50);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 25, resultsPerTerm: 50, jobsPerBatch: 25);
         var provider = new FakeProvider
         {
             SearchHandler = request =>
@@ -607,7 +609,6 @@ public class ScanServiceTests : IAsyncLifetime
         });
         var options = new CrawlerOptions
         {
-            JobsPerBatch = 25,
             LinkedInPageDelayMilliseconds = 0,
             LinkedInPageBudgetSeconds = 0,
             RateLimitRetryCount = 0,
@@ -858,7 +859,7 @@ public class ScanServiceTests : IAsyncLifetime
     [Fact]
     public async Task ExecuteRun_pages_through_results_and_reads_details_from_each_page()
     {
-        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 2, resultsPerTerm: 50);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 2, resultsPerTerm: 50, jobsPerBatch: 100);
         var provider = new FakeProvider
         {
             SearchHandler = request =>
@@ -886,7 +887,7 @@ public class ScanServiceTests : IAsyncLifetime
 
         // Without proxies LinkedIn stops at one small batch, so the paging path is exercised with
         // a bigger batch limit.
-        var options = new CrawlerOptions { JobsPerBatch = 100, SearchBudgetMinutes = 0 };
+        var options = new CrawlerOptions { SearchBudgetMinutes = 0 };
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
         var csharpRequests = provider.SearchRequests.Where(request => request.SearchTerm == "C#").ToList();
@@ -911,7 +912,7 @@ public class ScanServiceTests : IAsyncLifetime
     [Fact]
     public async Task ExecuteRun_asks_a_term_once_per_board_even_when_the_batch_repeats_listings()
     {
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 200);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 200, jobsPerBatch: 200);
         CrawlerJob Job(int n) => new()
         {
             Id = $"li-{n}",
@@ -937,7 +938,7 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 200, SearchBudgetMinutes = 0 })
+        await CreateService(provider, new CrawlerOptions { SearchBudgetMinutes = 0 })
             .ExecuteRunAsync(workspaceId, runId);
 
         // A batch that comes back short ends that term on the board instead of paging forever.
@@ -951,7 +952,7 @@ public class ScanServiceTests : IAsyncLifetime
     {
         // Indeed is crawled like LinkedIn now: a 40-job term is two 20-job batches, each saved
         // right away, and complete records need no get_job_details round trips.
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 40, boards: ["indeed"]);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 40, boards: ["indeed"], jobsPerBatch: 20);
         var provider = new FakeProvider
         {
             SearchHandler = request =>
@@ -977,7 +978,7 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 20 })
+        await CreateService(provider)
             .ExecuteRunAsync(workspaceId, runId);
 
         var requests = provider.SearchRequests.Where(r => r.SearchTerm == "C#").ToList();
@@ -996,7 +997,7 @@ public class ScanServiceTests : IAsyncLifetime
     {
         // Xing follows the LinkedIn batch rules: two 20-job batches for a 40-job term, and a
         // 429 is waited out and the same batch asked again.
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 40, boards: ["xing"]);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 40, boards: ["xing"], jobsPerBatch: 20);
         var xingCalls = 0;
         var provider = new FakeProvider
         {
@@ -1031,7 +1032,6 @@ public class ScanServiceTests : IAsyncLifetime
         };
         var options = new CrawlerOptions
         {
-            JobsPerBatch = 20,
             RateLimitRetryDelaySeconds = 0,
             RateLimitCooldownMinutes = 0,
         };
@@ -1054,7 +1054,7 @@ public class ScanServiceTests : IAsyncLifetime
         // No board gets two search calls at once: an 80-result term in 20-job batches asks the
         // four batches one after another, so a board's per-address quota is never burned twice as
         // fast.
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["indeed"]);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["indeed"], jobsPerBatch: 20);
         var active = 0;
         var maxActive = 0;
         var provider = new FakeProvider
@@ -1085,7 +1085,7 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 20, SearchBudgetMinutes = 0 })
+        await CreateService(provider, new CrawlerOptions { SearchBudgetMinutes = 0 })
             .ExecuteRunAsync(workspaceId, runId);
 
         Assert.Equal(1, maxActive);
@@ -1100,7 +1100,7 @@ public class ScanServiceTests : IAsyncLifetime
     {
         // LinkedIn answers HTTP 429 per IP address: its batches wait for each other when no
         // proxies give each batch its own exit address.
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["linkedin"]);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["linkedin"], jobsPerBatch: 20);
         var active = 0;
         var maxActive = 0;
         var provider = new FakeProvider
@@ -1131,7 +1131,7 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 20, SearchBudgetMinutes = 0 })
+        await CreateService(provider, new CrawlerOptions { SearchBudgetMinutes = 0 })
             .ExecuteRunAsync(workspaceId, runId);
 
         Assert.Equal(1, maxActive);
@@ -1335,7 +1335,7 @@ public class ScanServiceTests : IAsyncLifetime
     [Fact]
     public async Task ExecuteRun_caps_linkedin_batches_without_proxies_and_reports_each_batch()
     {
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 1000);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 1000, jobsPerBatch: 100);
         var provider = new FakeProvider
         {
             SearchHandler = request => request.SearchTerm == "C#"
@@ -1347,7 +1347,7 @@ public class ScanServiceTests : IAsyncLifetime
                     [])
                 : new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []),
         };
-        var options = new CrawlerOptions { JobsPerBatch = 100, SearchBudgetMinutes = 0 };
+        var options = new CrawlerOptions { SearchBudgetMinutes = 0 };
 
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
@@ -1365,7 +1365,7 @@ public class ScanServiceTests : IAsyncLifetime
     [Fact]
     public async Task ExecuteRun_pages_a_linkedin_term_in_small_batches_up_to_results_per_term()
     {
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 100);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 100, jobsPerBatch: 25);
         var provider = new FakeProvider
         {
             SearchHandler = request =>
@@ -1381,7 +1381,7 @@ public class ScanServiceTests : IAsyncLifetime
                     []);
             },
         };
-        var options = new CrawlerOptions { JobsPerBatch = 25, SearchBudgetMinutes = 0 };
+        var options = new CrawlerOptions { SearchBudgetMinutes = 0 };
 
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
@@ -1404,7 +1404,7 @@ public class ScanServiceTests : IAsyncLifetime
     [Fact]
     public async Task ExecuteRun_reports_a_linkedin_429_and_keeps_the_jobs_it_got()
     {
-        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 1000);
+        var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 1000, jobsPerBatch: 100);
         var provider = new FakeProvider
         {
             SearchHandler = request => request.SearchTerm == "C#"
@@ -1418,7 +1418,6 @@ public class ScanServiceTests : IAsyncLifetime
         };
         var options = new CrawlerOptions
         {
-            JobsPerBatch = 100,
             SearchBudgetMinutes = 0,
             RateLimitRetryCount = 0,
         };

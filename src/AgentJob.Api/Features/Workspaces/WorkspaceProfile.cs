@@ -91,6 +91,11 @@ public sealed record SourceOptions
     public string Location { get; init; } = "";
     /// <summary>How many jobs one search term collects per board; one call fetches the whole batch.</summary>
     public int ResultsPerTerm { get; init; } = 1000;
+    /// <summary>
+    /// Jobs one board call asks for (one batch). Each batch is written to the feed as soon as it
+    /// arrives, so the desk fills while the scan runs and a rate limit only cuts off one batch.
+    /// </summary>
+    public int JobsPerBatch { get; init; } = Crawler.CrawlerOptions.DefaultBatchSize;
     public int? HoursOld { get; init; } = 720;
 
     public bool RemoteOnly { get; init; }
@@ -135,6 +140,10 @@ public sealed record SourceOptions
                 : (Description ?? "").Trim(),
             Location = (Location ?? "").Trim(),
             ResultsPerTerm = Math.Clamp(ResultsPerTerm <= 0 ? 1000 : ResultsPerTerm, 1, MaxResultsPerTerm),
+            JobsPerBatch = Math.Clamp(
+                JobsPerBatch <= 0 ? Crawler.CrawlerOptions.DefaultBatchSize : JobsPerBatch,
+                Crawler.CrawlerOptions.MinBatchSize,
+                Crawler.CrawlerOptions.MaxBatchSize),
             HoursOld = HoursOld is > 0 ? Math.Clamp(HoursOld.Value, 1, 24 * 365) : null,
             JobType = jobType,
             IndeedCountry = string.IsNullOrWhiteSpace(IndeedCountry) ? "usa" : IndeedCountry.Trim().ToLowerInvariant(),

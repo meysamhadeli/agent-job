@@ -192,7 +192,9 @@ public class ResumeTextTests : IAsyncLifetime
         var plain = engine.Score(listing, profile, new DateOnly(2026, 12, 25));
         var withResume = engine.Score(listing, profile, new DateOnly(2026, 12, 25), new ScoreContext(ResumeText: resumeText));
 
-        Assert.Equal(1.0, plain.Lines.Single(line => line.Key == "skills").Ratio);
+        // Four of the five asks come from the profile; the resume text closes the Docker gap without
+        // the eleven unused skills it also names dragging the line down.
+        Assert.Equal(0.8, plain.Lines.Single(line => line.Key == "skills").Ratio);
         Assert.Equal(1.0, withResume.Lines.Single(line => line.Key == "skills").Ratio);
         Assert.Contains("Job needs C#, .NET, ASP.NET Core, SQL", withResume.Lines.Single(line => line.Key == "skills").Note);
         Assert.Contains("from the resume text", withResume.Lines.Single(line => line.Key == "skills").Note);
@@ -200,7 +202,7 @@ public class ResumeTextTests : IAsyncLifetime
     }
 
     [Fact]
-    public void Resume_skills_only_top_up_the_skills_line_by_a_quarter()
+    public void Resume_skills_cover_the_asks_the_profile_alone_does_not()
     {
         var engine = new ScoreEngine();
         var profile = new SearchProfile
@@ -214,12 +216,15 @@ public class ResumeTextTests : IAsyncLifetime
             false, "fulltime", null, new DateOnly(2026, 12, 20), null, null);
         var resumeText = "Skills: Docker, Kubernetes, React, Angular, TypeScript, Redis.";
 
+        var plain = engine.Score(listing, profile, new DateOnly(2026, 12, 25));
         var result = engine.Score(listing, profile, new DateOnly(2026, 12, 25), new ScoreContext(ResumeText: resumeText));
         var skills = result.Lines.Single(line => line.Key == "skills");
 
-        // 2 of 4 profile skills (0.5) plus the resume bonus capped at 0.25.
-        Assert.Equal(0.75, skills.Ratio);
+        // The ad asks for five skills: the profile covers two, the resume text the other three.
+        Assert.Equal(0.4, plain.Lines.Single(line => line.Key == "skills").Ratio);
+        Assert.Equal(1.0, skills.Ratio);
         Assert.Contains("Job needs C#, .NET", skills.Note);
+        Assert.Contains("from the resume text", skills.Note);
     }
 
     [Fact]

@@ -39,6 +39,7 @@ interface FormState {
   /** Pasted resume text: the only resume text AI drafts and scoring read. */
   resumeText: string;
   resultsPerTerm: string;
+  jobsPerBatch: string;
   hoursOld: string;
   remoteOnly: boolean;
   easyApplyOnly: boolean;
@@ -70,6 +71,7 @@ const DEFAULT_FORM: FormState = {
   description: '',
   resumeText: '',
   resultsPerTerm: '1000',
+  jobsPerBatch: '10',
   hoursOld: '720',
   remoteOnly: false,
   easyApplyOnly: false,
@@ -115,6 +117,7 @@ function toForm(workspace: WorkspaceDetail | null): FormState {
     description: sourceOptions.description ?? '',
     resumeText: workspace.resumeText ?? '',
     resultsPerTerm: String(sourceOptions.resultsPerTerm),
+    jobsPerBatch: String(sourceOptions.jobsPerBatch ?? 10),
     hoursOld: sourceOptions.hoursOld == null ? '' : String(sourceOptions.hoursOld),
     remoteOnly: sourceOptions.remoteOnly,
     easyApplyOnly: sourceOptions.easyApplyOnly,
@@ -139,6 +142,25 @@ function splitList(value: string): string[] {
 function toNumber(value: string, fallback: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+const MAX_RESULTS_PER_SCAN = 2000;
+const MIN_JOBS_PER_BATCH = 10;
+const MAX_JOBS_PER_BATCH = 100;
+
+/**
+ * Jobs-per-batch range for the current "Results per scan": a batch larger than the scan target
+ * can never be used, so the upper bound follows it (10 = one search-page read, 100 = the
+ * crawler's per-workspace batch cap).
+ */
+function batchBounds(resultsPerTerm: string): { min: number; max: number } {
+  const results = Math.max(1, Math.min(MAX_RESULTS_PER_SCAN, toNumber(resultsPerTerm, 1000)));
+  return { min: MIN_JOBS_PER_BATCH, max: Math.max(MIN_JOBS_PER_BATCH, Math.min(MAX_JOBS_PER_BATCH, results)) };
+}
+
+function clampBatch(value: string, resultsPerTerm: string): number {
+  const bounds = batchBounds(resultsPerTerm);
+  return Math.max(bounds.min, Math.min(bounds.max, toNumber(value, MIN_JOBS_PER_BATCH)));
 }
 
 /** Location string built from the unsaved country/city controls, for the preview calls. */
@@ -186,7 +208,8 @@ function toPayload(form: FormState): WorkspacePayload {
       terms: splitList(form.terms),
       description: form.description.trim(),
       location: searchLocation,
-      resultsPerTerm: Math.max(1, Math.min(2000, toNumber(form.resultsPerTerm, 1000))),
+      resultsPerTerm: Math.max(1, Math.min(MAX_RESULTS_PER_SCAN, toNumber(form.resultsPerTerm, 1000))),
+      jobsPerBatch: clampBatch(form.jobsPerBatch, form.resultsPerTerm),
       hoursOld: form.hoursOld === '' ? null : Math.max(1, toNumber(form.hoursOld, 720)),
 
       remoteOnly: form.remoteOnly,
@@ -335,6 +358,9 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
     }));
   };
 
+  const batch = batchBounds(form.resultsPerTerm);
+  const batchValue = String(clampBatch(form.jobsPerBatch, form.resultsPerTerm));
+
   return (
     <div
       className="dialog-backdrop"
@@ -383,6 +409,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                     <option key={country.code} value={country.code}>{country.name}</option>
                   ))}
                 </select>
+                <span className="hint">Where the search runs. Also sets the salary currency.</span>
               </div>
               <div className="field">
                 <label htmlFor="ws-city">City</label>
@@ -392,6 +419,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   onChange={(event) => update('city', event.target.value)}
                   placeholder="Optional, e.g. Berlin"
                 />
+                <span className="hint">Optional. Leave empty to search the whole country.</span>
               </div>
             </div>
             <div className="field">
@@ -459,6 +487,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                     </label>
                   ))}
                 </div>
+                <span className="hint">Where you are willing to work. Used for scoring.</span>
               </div>
               <div className="field">
                 <span className="label-text">Easy apply</span>
@@ -473,6 +502,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                     Easy apply only
                   </label>
                 </div>
+                <span className="hint">Only jobs you can apply to on the board itself.</span>
               </div>
             </div>
             <div className="field-grid three">
@@ -511,6 +541,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   <option value="senior">Senior</option>
                   <option value="lead">Lead</option>
                 </select>
+                <span className="hint">Optional. Feeds the seniority match score.</span>
               </div>
             </div>
             <details className="more-boards">
@@ -573,8 +604,9 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   </label>
                 ))}
               </div>
+              <span className="hint">The boards a scan searches.</span>
             </div>
-            <div className="field-grid">
+            <div className="field-grid three">
               <div className="field">
                 <label htmlFor="ws-hours">Posted within</label>
                 <select id="ws-hours" value={form.hoursOld} onChange={(event) => update('hoursOld', event.target.value)}>
@@ -582,6 +614,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                     <option key={option.value} value={option.value}>{option.label}</option>
                   ))}
                 </select>
+                <span className="hint">Only jobs posted in this window.</span>
               </div>
               <div className="field">
                 <label htmlFor="ws-results-per-term">Results per scan</label>
@@ -589,13 +622,34 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   id="ws-results-per-term"
                   type="number"
                   min={1}
-                  max={2000}
+                  max={MAX_RESULTS_PER_SCAN}
                   value={form.resultsPerTerm}
-                  onChange={(event) => update('resultsPerTerm', event.target.value)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setForm((current) => ({
+                      ...current,
+                      resultsPerTerm: value,
+                      jobsPerBatch: String(clampBatch(current.jobsPerBatch, value)),
+                    }));
+                  }}
                 />
                 <span className="hint">
-                  How many jobs the scan keeps in the desk (1–2000). Each keyword is searched for up to that many
-                  and the scan stops once the desk has them.
+                  How many jobs a scan saves for you (1–2000).
+                </span>
+              </div>
+              <div className="field">
+                <label htmlFor="ws-jobs-per-batch">Jobs per batch</label>
+                <input
+                  id="ws-jobs-per-batch"
+                  type="number"
+                  min={batch.min}
+                  max={batch.max}
+                  value={batchValue}
+                  onChange={(event) => update('jobsPerBatch', event.target.value)}
+                />
+                <span className="hint">
+                  Jobs one board call asks for (10–100, never more than Results per scan). Small batches fill the
+                  desk sooner.
                 </span>
               </div>
             </div>

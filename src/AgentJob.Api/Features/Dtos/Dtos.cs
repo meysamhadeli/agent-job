@@ -317,9 +317,8 @@ public static class DtoMapper
 
     public static IReadOnlyList<ScoreLineDto> MapScoreLines(string scoreJson) =>
         WorkspaceJson.ReadList<ScoreLine>(scoreJson)
-            // Seniority still decides part of the score (junior and internship ads sink), it is just
-            // not shown as a bar: the box lists title, job skills, keywords and salary.
-            .Where(line => line.Key != "seniority")
+            // Every weighted line is shown, seniority included: the points in the box add up to
+            // the ring, so no line can silently move the score.
             .Select(line => new ScoreLineDto(line.Key, line.Label, line.Weight, line.Ratio, line.Note))
             .ToList();
 

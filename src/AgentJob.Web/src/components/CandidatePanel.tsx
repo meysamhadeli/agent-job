@@ -10,6 +10,10 @@ interface Props {
 
 const asDate = (value: string) => (/^\d{4}-\d{2}-\d{2}$/.test(value ?? '') ? value : '');
 
+// fullName writes through to firstName/lastName, confirmEmail guards the email input;
+// neither is stored on its own.
+type FieldKey = keyof CandidateProfile | 'fullName' | 'confirmEmail';
+
 const EMPTY: CandidateProfile = {
   firstName: '',
   lastName: '',
@@ -35,13 +39,18 @@ export default function CandidatePanel(_props: Props) {
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Raw text while the full-name box is being typed in; null shows the derived name.
+  const [fullNameDraft, setFullNameDraft] = useState<string | null>(null);
+  const [confirmEmail, setConfirmEmail] = useState('');
 
   useEffect(() => {
     let cancelled = false;
     api
       .getCandidate()
       .then((result) => {
-        if (!cancelled) setProfile({ ...EMPTY, ...result, availability: asDate(result.availability) });
+        if (cancelled) return;
+        setProfile({ ...EMPTY, ...result, availability: asDate(result.availability) });
+        setConfirmEmail(result.email ?? '');
       })
       .catch((caught) => {
         if (!cancelled) setError(errorMessage(caught));
@@ -57,8 +66,26 @@ export default function CandidatePanel(_props: Props) {
   const field = <K extends keyof CandidateProfile>(key: K, value: CandidateProfile[K]) =>
     setProfile((current) => ({ ...current, [key]: value }));
 
+  const derivedFullName = `${profile.firstName} ${profile.lastName}`.trim();
+
+  // Typing a full name fills first and last name: the first word is the first name.
+  const applyFullName = (value: string) => {
+    setFullNameDraft(value);
+    const parts = value.trim().split(/\s+/).filter(Boolean);
+    setProfile((current) => ({
+      ...current,
+      firstName: parts[0] ?? '',
+      lastName: parts.slice(1).join(' '),
+    }));
+  };
+
   async function save(event?: FormEvent) {
     event?.preventDefault();
+    if (profile.email.trim().toLowerCase() !== confirmEmail.trim().toLowerCase()) {
+      setStatus(null);
+      setError('Email and confirm email must match.');
+      return;
+    }
     setSaving(true);
     setError(null);
     setStatus(null);
@@ -66,6 +93,8 @@ export default function CandidatePanel(_props: Props) {
       const payload: CandidatePayload = { ...profile };
       const saved = await api.updateCandidate(payload);
       setProfile({ ...EMPTY, ...saved, availability: asDate(saved.availability) });
+      setFullNameDraft(null);
+      setConfirmEmail(saved.email ?? '');
       setStatus('Candidate facts saved.');
     } catch (caught) {
       setError(errorMessage(caught));
@@ -74,10 +103,12 @@ export default function CandidatePanel(_props: Props) {
     }
   }
 
-  const textFields: { key: keyof CandidateProfile; label: string; type?: string; placeholder?: string }[] = [
+  const textFields: { key: FieldKey; label: string; type?: string; placeholder?: string; wide?: boolean }[] = [
+    { key: 'fullName', label: 'Full name', placeholder: 'First name Last name', wide: true },
     { key: 'firstName', label: 'First name' },
     { key: 'lastName', label: 'Last name' },
     { key: 'email', label: 'Email', type: 'email' },
+    { key: 'confirmEmail', label: 'Confirm email', type: 'email', placeholder: 'Repeat your email' },
     { key: 'phone', label: 'Phone' },
     { key: 'address', label: 'Street address' },
     { key: 'city', label: 'City' },
@@ -93,6 +124,12 @@ export default function CandidatePanel(_props: Props) {
     { key: 'languages', label: 'Languages', placeholder: 'English, German' },
   ];
 
+  const valueFor = (key: FieldKey): string => {
+    if (key === 'fullName') return fullNameDraft ?? derivedFullName;
+    if (key === 'confirmEmail') return confirmEmail;
+    return String(profile[key] ?? '');
+  };
+
   if (loading) return <p className="section-note">Loading candidate facts…</p>;
 
   return (
@@ -100,7 +137,7 @@ export default function CandidatePanel(_props: Props) {
       <h3>Profile</h3>
       <div className="field-grid">
         {textFields.map((item) => (
-          <div className="field" key={item.key}>
+          <div className={item.wide ? 'field wide' : 'field'} key={item.key}>
             <label htmlFor={`cand-${item.key}`}>{item.label}</label>
             {item.key === 'country' ? (
               <select
@@ -120,14 +157,20 @@ export default function CandidatePanel(_props: Props) {
               <input
                 id={`cand-${item.key}`}
                 type={item.type ?? 'text'}
-                value={String(profile[item.key] ?? '')}
+                value={valueFor(item.key)}
                 onChange={(event) => {
-                  if (item.key === 'salaryExpectation') {
-                    field(item.key, event.target.value.replace(/[^\d]/g, ''));
+                  const value = event.target.value;
+                  if (item.key === 'fullName') {
+                    applyFullName(value);
+                  } else if (item.key === 'confirmEmail') {
+                    setConfirmEmail(value);
+                  } else if (item.key === 'salaryExpectation') {
+                    field(item.key, value.replace(/[^\d]/g, ''));
                   } else {
-                    field(item.key, event.target.value);
+                    field(item.key, value);
                   }
                 }}
+                onBlur={item.key === 'fullName' ? () => setFullNameDraft(null) : undefined}
                 placeholder={item.placeholder}
                 min={item.type === 'number' ? 0 : undefined}
                 inputMode={item.key === 'salaryExpectation' ? 'numeric' : undefined}

@@ -387,9 +387,9 @@ public sealed class ScanService(
             // steps instead of one long wait, and a board failure only cuts off the tail of one
             // batch. The target a term is paged up to stays Results per term.
             var boardBatch = Math.Clamp(
-                crawlerOptions?.Value.JobsPerBatch ?? CrawlerOptions.DefaultBatchSize,
+                options.JobsPerBatch,
                 CrawlerOptions.MinBatchSize,
-                CrawlerOptions.MaxResultsPerRequest);
+                CrawlerOptions.MaxBatchSize);
             // Batches of one term always run one after another: every board rate-limits per exit
             // address, so parallel calls only burn the quota faster and answer HTTP 429 sooner.
             if (configuredProxies.Count > 0)

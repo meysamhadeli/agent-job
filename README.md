@@ -77,9 +77,10 @@ scraper in the API, so the boards above are the complete coverage list.
 
 ### 🎯 Scoring and tracking
 
-- Fit score **0–100** with a visible breakdown: **Title match**, **Job skills** (profile skills +
-  resume text), **Search keywords**, **Seniority**, **Salary**, plus **Elimination rules**
-  (verify / exclude) and exclusion/eligibility flags.
+- Fit score **0–100** with a visible breakdown that adds up to the ring: **Title match**,
+  **Job skills** (share of the skills the ad asks for that your profile and resume text cover,
+  with the missing ones named), **Search keywords** (found of searched), **Seniority**, **Salary**,
+  plus **Elimination rules** (verify / exclude) and exclusion/eligibility flags.
 - Feed with **To apply / Applied / Rejected** tabs, search, score tiers, company logos,
   **Easy apply** tag, posted age, applicant count, stars and pagination.
 - Reader with the full posting (markdown-formatted), listed skills, contact email, company
@@ -91,8 +92,9 @@ scraper in the API, so the boards above are the complete coverage list.
 - Upload a CV (**PDF, DOCX, TXT, MD**); its extracted text is preview-only and never sent to an
   AI model or the scorer.
 - **Resume text** is the only resume the AI and scorer read.
-- **Candidate facts** (name, email, phone, address, links, salary expectation, notice period,
-  work authorization, availability, languages) edited once, reused for autofill.
+- **Candidate facts** (full name, name, email with a confirm-email guard, phone, address, links,
+  salary expectation, notice period, work authorization, availability, languages) edited once,
+  reused for autofill.
 - Optional **OpenAI-compatible AI assistant** (base URL, model, key in **Settings → AI assistant**):
   chat about a listing/workspace, ✦ search-brief drafting in workspace settings, extension
   ✦ field and cover-letter drafting.
@@ -219,8 +221,9 @@ legacy data from `src/AgentJob.Api/App_Data` is copied in on first start.
 | Key | Purpose |
 | --- | --- |
 | `Storage:DatabasePath` | Override the SQLite path |
-| `Crawler:*` | User agent, jobs per batch, page delays/budget, rate-limit retries, cooldown and first 429 pause (backend only), search budget |
+| `Crawler:*` | User agent, page delays/budget, rate-limit retries, cooldown and first 429 pause (backend only), search budget |
 | `Cors:Origins` | Allowed frontend origins (`app://agentjob` is always allowed) |
 
 App settings stored in the database (**Settings** dialog): **Candidate facts**,
-**AI assistant** (OpenAI-compatible base URL/model/key), **Job crawler**, **Proxy**.
+**AI assistant** (OpenAI-compatible base URL/model/key), **Proxy**. Scan sizing (results per
+scan, jobs per batch) lives in each workspace's own settings.

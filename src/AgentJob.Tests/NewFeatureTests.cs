@@ -249,28 +249,22 @@ public class NewFeatureTests : IAsyncLifetime
         var store = new CrawlerSettingsStore(new CrawlerOptions());
         var service = new SettingsService(Factory(), store);
         var defaults = await service.GetAsync();
-        Assert.Equal(10, defaults.Crawler.JobsPerBatch);
-        Assert.Equal(3, defaults.Crawler.RateLimitRetryCount);
-        Assert.Equal(3, defaults.CrawlerDefaults.RateLimitRetryCount);
+        Assert.Equal(8000, defaults.Crawler.LinkedInPageDelayMilliseconds);
+        Assert.Equal(1, defaults.Crawler.RateLimitCooldownMinutes);
 
-        // Out-of-range numbers are clamped and list entries cleaned before they reach the crawler.
-        var wanted = defaults.Crawler with
-        {
-            JobsPerBatch = 5,
-            RateLimitRetryCount = 99,
-        };
+        // Out-of-range numbers are clamped before they reach the crawler.
+        var wanted = defaults.Crawler with { LinkedInPageDelayMilliseconds = 999_999 };
         var updated = await service.UpdateAsync(new UpdateAppSettingsRequest(
             null, null, null, null, null, null, null, null, null, null, null, null, null, wanted));
-        Assert.Equal(10, updated.Crawler.JobsPerBatch);
-        Assert.Equal(10, updated.Crawler.RateLimitRetryCount);
+        Assert.Equal(60000, updated.Crawler.LinkedInPageDelayMilliseconds);
 
         // The scan pipeline reads IOptions<CrawlerOptions>, which follows the saved row. The
-        // LinkedIn search-page gap and the first 429 pause are backend-only tuning, so saving a
-        // row never changes them.
+        // batch size is a workspace setting, and the retry count, the LinkedIn search-page gap and
+        // the first 429 pause are backend-only tuning: saving a row never changes them.
         Assert.Equal(30, store.Current.RateLimitRetryDelaySeconds);
         Assert.Equal(7000, store.Current.LinkedInSearchPageDelayMilliseconds);
-        Assert.Equal(10, store.Current.RateLimitRetryCount);
-        Assert.Equal(3, (await service.GetAsync()).CrawlerDefaults.RateLimitRetryCount);
+        Assert.Equal(3, store.Current.RateLimitRetryCount);
+        Assert.Equal(60000, store.Current.LinkedInPageDelayMilliseconds);
 
         // Proxies live in the general settings' Proxy tab, cleaned and applied live.
         var proxied = await service.UpdateAsync(new UpdateAppSettingsRequest(

@@ -26,6 +26,8 @@ export interface SourceOptions {
   description: string;
   location: string;
   resultsPerTerm: number;
+  /** Jobs one board call asks for (one batch); each batch lands in the feed as it arrives. */
+  jobsPerBatch: number;
   hoursOld: number | null;
   remoteOnly: boolean;
   easyApplyOnly: boolean;
@@ -264,10 +266,8 @@ export interface AppSettings {
 }
 
 export interface CrawlerSettings {
-  jobsPerBatch: number;
   linkedInPageDelayMilliseconds: number;
   linkedInPageBudgetSeconds: number;
-  rateLimitRetryCount: number;
   rateLimitCooldownMinutes: number;
   searchBudgetMinutes: number;
 }

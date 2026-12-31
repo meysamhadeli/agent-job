@@ -86,6 +86,42 @@ public class ScoreEngineTests
     }
 
     [Fact]
+    public void Job_skills_line_measures_the_asks_of_the_posting_and_names_the_missing_ones()
+    {
+        // The number is coverage of what the ad asks for: a skill the candidate lists that the ad
+        // never mentions must not hold the line back, and one it asks for that the candidate does
+        // not list must never read as full marks.
+        var profile = Profile().Normalized();
+        var covered = _engine.Score(Listing(description: "We build APIs with C#."), profile, Today);
+        var lacking = _engine.Score(Listing(description: "You bring C# and Kubernetes and Terraform."), profile, Today);
+
+        Assert.Equal(1.0, covered.Lines.Single(line => line.Key == "skills").Ratio);
+        Assert.Contains("you have all of them", covered.Lines.Single(line => line.Key == "skills").Note);
+
+        var skills = lacking.Lines.Single(line => line.Key == "skills");
+        Assert.True(skills.Ratio < 1.0, $"ratio was {skills.Ratio}");
+        Assert.Contains("missing", skills.Note);
+        Assert.Contains("Kubernetes", skills.Note);
+        Assert.True(lacking.Total < covered.Total, $"{lacking.Total} vs {covered.Total}");
+    }
+
+    [Fact]
+    public void Search_keyword_line_counts_found_keywords_regardless_of_where_they_appear()
+    {
+        // "2 of 2 search keywords found" must read 20 / 20 on the bar; where a keyword appeared is
+        // still spelled out in the note.
+        var profile = Profile().Normalized();
+        var context = new ScoreContext(Keywords: ["C#", ".NET"]);
+        var inTitle = _engine.Score(Listing(title: "C# .NET Developer"), profile, Today, context);
+        var inDescription = _engine.Score(Listing(title: "Backend Developer", description: "C# und .NET"), profile, Today, context);
+
+        Assert.Equal(1.0, inTitle.Lines.Single(line => line.Key == "keywords").Ratio);
+        var split = inDescription.Lines.Single(line => line.Key == "keywords");
+        Assert.Equal(1.0, split.Ratio);
+        Assert.Contains("2 in the description", split.Note);
+    }
+
+    [Fact]
     public void Excluded_keyword_drops_listing_to_zero()
     {
         var profile = (Profile() with { ExcludeKeywords = ["PHP"] }).Normalized();
@@ -212,17 +248,19 @@ public class ScoreEngineTests
     }
 
     [Fact]
-    public void Keyword_in_the_job_title_counts_more_than_one_only_in_the_description()
+    public void Keyword_line_reports_where_a_found_keyword_appeared()
     {
+        // A found keyword counts as found wherever it shows up, so "1 of 1 found" is 20 / 20 both
+        // ways; the note still says whether it sat in the title or only in the posting text.
         var profile = Profile().Normalized();
         var context = new ScoreContext(Keywords: ["Docker"]);
         var inTitle = _engine.Score(Listing(title: "Docker Developer"), profile, Today, context);
         var inDescription = _engine.Score(Listing(title: "C# .NET Developer", description: "We build with C#, .NET and Docker."), profile, Today, context);
 
         Assert.Equal(1.0, inTitle.Lines.Single(line => line.Key == "keywords").Ratio);
-        Assert.Equal(0.8, inDescription.Lines.Single(line => line.Key == "keywords").Ratio);
-        Assert.Contains("in the title", inTitle.Lines.Single(line => line.Key == "keywords").Note);
-        Assert.Contains("in the description", inDescription.Lines.Single(line => line.Key == "keywords").Note);
+        Assert.Equal(1.0, inDescription.Lines.Single(line => line.Key == "keywords").Ratio);
+        Assert.Contains("1 in the title", inTitle.Lines.Single(line => line.Key == "keywords").Note);
+        Assert.Contains("1 in the description", inDescription.Lines.Single(line => line.Key == "keywords").Note);
     }
 
     [Fact]

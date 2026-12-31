@@ -13,10 +13,20 @@ public sealed class CrawlerOptions
     /// <summary>Largest per-board batch one search call asks for.</summary>
     public const int MaxResultsPerRequest = 1000;
 
+    /// <summary>
+    /// Largest batch a workspace setting may ask for: a bigger batch only delays the first
+    /// listings in the feed, since every batch is saved and polled in as soon as it arrives.
+    /// </summary>
+    public const int MaxBatchSize = 100;
+
     /// <summary>How many listings one detail read may ask for.</summary>
     public const int MaxDetailBatchSize = 5;
 
-    /// <summary>Jobs one board call asks for when nothing else is configured.</summary>
+    /// <summary>
+    /// Jobs one board call asks for when a workspace does not set its own batch size. The batch
+    /// size is a workspace setting (<c>SourceOptions.JobsPerBatch</c>); this is only the default
+    /// the dialog pre-fills and the clamp range the scan uses.
+    /// </summary>
     public const int DefaultBatchSize = 10;
 
     /// <summary>Listings one background polish chunk heals at a time.</summary>
@@ -36,14 +46,6 @@ public sealed class CrawlerOptions
     /// </summary>
     public string UserAgent { get; set; } =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-    /// <summary>
-    /// Jobs one board call asks for, on every board. Each batch is saved to the desk as soon as it
-    /// comes back, so the feed fills while the scan runs instead of waiting for the whole term (the
-    /// scan keeps paging a term up to its Results per term target), and a 429 only cuts off the tail
-    /// of one batch. 10 jobs is one LinkedIn search page read.
-    /// </summary>
-    public int JobsPerBatch { get; set; } = DefaultBatchSize;
 
     /// <summary>
     /// Minimum milliseconds between two LinkedIn guest search pages (10 jobs each). The endpoint
