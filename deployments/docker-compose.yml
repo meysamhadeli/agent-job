@@ -14,7 +14,17 @@ services:
     ports:
       - "5229:5229"
     volumes:
-      - autojob-data:/app/App_Data
+      # The API writes to the platform app-data folder (%APPDATA%/AgentJob/App_Data on Windows),
+      # which is where the Electron app and a local `dotnet run` keep autojob.db, the CV files
+      # and the proxy settings. Mounting that same folder (instead of a private named volume) is
+      # what makes `docker compose up` show exactly the data of the local run. Set
+      # AGENTJOB_DATA_DIR to point somewhere else; only one API at a time may write the file.
+      - ${AGENTJOB_DATA_DIR:-${APPDATA}/AgentJob/App_Data}:/app/App_Data
+    # A proxy started on the host (Settings → Proxy: http://127.0.0.1:<port>) is the container's
+    # own loopback, so the crawler reaches it as host.docker.internal. On Linux the name has to be
+    # mapped explicitly; Docker Desktop resolves it either way.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
   web:
@@ -26,6 +36,3 @@ services:
     ports:
       - "5173:80"
     restart: unless-stopped
-
-volumes:
-  autojob-data:

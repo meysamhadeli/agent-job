@@ -5,33 +5,27 @@ namespace AgentJob.Api.Features.Crawler;
 
 /// <summary>
 /// Editable job-crawler settings, saved from the settings dialog's Job crawler tab. The defaults
-/// come from appsettings.json's Crawler section and are tuned for LinkedIn's guest search: a 50-job
-/// batch (saved to the feed as soon as it arrives), a 7 s gap between LinkedIn page reads and two
-/// retries after a 429 with growing pauses.
+/// come from appsettings.json's Crawler section: a 10-job batch (saved to the feed as soon as it
+/// arrives) and three retries after a 429. The gap between the LinkedIn search pages and the first
+/// pause after a 429 are backend-only tuning (<c>Crawler:LinkedInSearchPageDelayMilliseconds</c>,
+/// <c>Crawler:RateLimitRetryDelaySeconds</c>).
 /// </summary>
 public sealed record CrawlerSettingsDto(
-    int LinkedInResultsPerRequest,
-    int LinkedInSearchPageDelayMilliseconds,
+    int JobsPerBatch,
     int LinkedInPageDelayMilliseconds,
     int LinkedInPageBudgetSeconds,
     int RateLimitRetryCount,
-    int RateLimitRetryDelaySeconds,
     int RateLimitCooldownMinutes,
-    int SearchBudgetMinutes,
-    int BatchParallelism = CrawlerOptions.DefaultBatchParallelism)
+    int SearchBudgetMinutes)
 {
     /// <summary>Keeps every value inside the range the scan pipeline can work with.</summary>
     public CrawlerSettingsDto Normalized() => new(
-        Math.Clamp(LinkedInResultsPerRequest, CrawlerOptions.MinBatchSize, CrawlerOptions.MaxResultsPerRequest),
-        Clamp(LinkedInSearchPageDelayMilliseconds, 0, 60000),
+        Math.Clamp(JobsPerBatch, CrawlerOptions.MinBatchSize, CrawlerOptions.MaxResultsPerRequest),
         Clamp(LinkedInPageDelayMilliseconds, 0, 60000),
         Clamp(LinkedInPageBudgetSeconds, 0, 3600),
         Clamp(RateLimitRetryCount, 0, 10),
-        Clamp(RateLimitRetryDelaySeconds, 0, 600),
         Clamp(RateLimitCooldownMinutes, 0, 120),
-        Clamp(SearchBudgetMinutes, 0, 240),
-        // Rows saved before this setting existed carry no value: keep the shipped default.
-        Clamp(BatchParallelism <= 0 ? CrawlerOptions.DefaultBatchParallelism : BatchParallelism, 1, CrawlerOptions.MaxBatchParallelism));
+        Clamp(SearchBudgetMinutes, 0, 240));
 
     private static int Clamp(int value, int min, int max) => Math.Clamp(value, min, max);
 }
@@ -87,15 +81,12 @@ public sealed class CrawlerSettingsStore(CrawlerOptions defaults)
             .ToList();
 
     public static CrawlerSettingsDto ToDto(CrawlerOptions options) => new(
-        options.LinkedInResultsPerRequest,
-        options.LinkedInSearchPageDelayMilliseconds,
+        options.JobsPerBatch,
         options.LinkedInPageDelayMilliseconds,
         options.LinkedInPageBudgetSeconds,
         options.RateLimitRetryCount,
-        options.RateLimitRetryDelaySeconds,
         options.RateLimitCooldownMinutes,
-        options.SearchBudgetMinutes,
-        options.BatchParallelism);
+        options.SearchBudgetMinutes);
 
     public static CrawlerOptions ToOptions(CrawlerOptions defaults, CrawlerSettingsDto settings)
     {
@@ -104,16 +95,15 @@ public sealed class CrawlerSettingsStore(CrawlerOptions defaults)
         return new CrawlerOptions
         {
             Proxies = defaults.Proxies.ToList(),
-            LinkedInResultsPerRequest = clean.LinkedInResultsPerRequest,
-            LinkedInSearchPageDelayMilliseconds = clean.LinkedInSearchPageDelayMilliseconds,
+            JobsPerBatch = clean.JobsPerBatch,
             UserAgent = defaults.UserAgent,
+            LinkedInSearchPageDelayMilliseconds = defaults.LinkedInSearchPageDelayMilliseconds,
             LinkedInPageDelayMilliseconds = clean.LinkedInPageDelayMilliseconds,
             LinkedInPageBudgetSeconds = clean.LinkedInPageBudgetSeconds,
             RateLimitRetryCount = clean.RateLimitRetryCount,
-            RateLimitRetryDelaySeconds = clean.RateLimitRetryDelaySeconds,
+            RateLimitRetryDelaySeconds = defaults.RateLimitRetryDelaySeconds,
             RateLimitCooldownMinutes = clean.RateLimitCooldownMinutes,
             SearchBudgetMinutes = clean.SearchBudgetMinutes,
-            BatchParallelism = clean.BatchParallelism,
             LinkedInLogoRequestsPerRun = defaults.LinkedInLogoRequestsPerRun,
             LinkedInLogoBudgetSeconds = defaults.LinkedInLogoBudgetSeconds,
             WebsiteLogoRequestsPerRun = defaults.WebsiteLogoRequestsPerRun,

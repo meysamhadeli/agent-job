@@ -98,13 +98,13 @@ public class DirectScraperTests
             // The first page of a batch comes from the public search page (60 cards); the tests
             // answer both endpoints with the same two-card fixture.
             Assert.True(request.Url.Contains("/jobs/search?") || request.Url.Contains("seeMoreJobPostings/search"));
-            // The guest search keeps the session cookies and looks like a request from the jobs
-            // search page: measured, that raises how many pages LinkedIn hands out before it
-            // answers 429.
+            // The guest search keeps the session cookies: measured, the read that replays the
+            // cookies of a 429 answer passes while a fresh jar is refused again. The referer of
+            // the jobs search page must not be sent: measured, that header alone turns a passing
+            // read into HTTP 999.
             Assert.False(request.ClearCookies);
             Assert.NotNull(request.Headers);
-            Assert.True(request.Headers!.TryGetValue("referer", out var referer));
-            Assert.Contains("/jobs/search", referer);
+            Assert.False(request.Headers!.ContainsKey("referer"));
             return new CrawlerHttpResult(200, LinkedInPage);
         });
         var scraper = new LinkedInBoardScraper(http, NullLogger.Instance, pageDelayMilliseconds: 0);
@@ -219,6 +219,52 @@ public class DirectScraperTests
     }
 
     [Fact]
+    public async Task LinkedIn_scraper_paces_through_the_shared_pacer()
+    {
+        var calls = 0;
+        var http = new FakeHttp(_ => ++calls <= 1
+            ? new CrawlerHttpResult(429, "")
+            : new CrawlerHttpResult(200, LinkedInPage));
+        // Pacing at zero so the test does not wait the learned gap; the leases are still taken
+        // and every refusal is reported to the address's learner.
+        var pacer = new AgentJob.Api.Features.Listings.LinkedInPagePacer(
+            new FixedTimeProvider(Now),
+            Options.Create(new CrawlerOptions { LinkedInPageDelayMilliseconds = 0 }));
+        var scraper = new LinkedInBoardScraper(http, NullLogger.Instance, pageDelayMilliseconds: 0, pacer: pacer);
+
+        var result = await scraper.ScrapeAsync(new CrawlerSearchRequest { SearchTerm = "C#", ResultsWanted = 10 });
+
+        Assert.Null(result.Error);
+        Assert.Equal(2, result.Jobs.Count);
+        // The refused search page was asked again (paced), the card page after it passed (which
+        // clears the block count) and one seeMore page came back short and ended the batch.
+        Assert.Equal(3, http.Requests.Count);
+        Assert.Equal(http.Requests[0].Url, http.Requests[1].Url);
+        Assert.Equal(0, pacer.ConsecutiveBlocks);
+    }
+
+    [Fact]
+    public async Task LinkedIn_scraper_leaves_a_blocked_address_to_the_scan_cooldown()
+    {
+        // When the address stays refused after the pacer's single retry, the batch ends with the
+        // error instead of asking the seeMore endpoint into the same block: the scan queues it
+        // for the board's cooldown and asks the same offset again afterwards.
+        var http = new FakeHttp(_ => new CrawlerHttpResult(429, ""));
+        var pacer = new AgentJob.Api.Features.Listings.LinkedInPagePacer(
+            new FixedTimeProvider(Now),
+            Options.Create(new CrawlerOptions { LinkedInPageDelayMilliseconds = 0 }));
+        var scraper = new LinkedInBoardScraper(http, NullLogger.Instance, pageDelayMilliseconds: 0, pacer: pacer);
+
+        var result = await scraper.ScrapeAsync(new CrawlerSearchRequest { SearchTerm = "C#", ResultsWanted = 10 });
+
+        Assert.Equal("response status code 429 (blocked: use a proxy)", result.Error);
+        Assert.Empty(result.Jobs);
+        Assert.Equal(1 + LinkedInBoardScraper.MaxPacedPageThrottles, http.Requests.Count);
+        Assert.Equal(http.Requests[0].Url, http.Requests[1].Url);
+        Assert.True(pacer.IsBlocked());
+    }
+
+    [Fact]
     public async Task LinkedIn_scraper_gives_up_after_the_throttle_retries()
     {
         var http = new FakeHttp(_ => new CrawlerHttpResult(429, ""));
@@ -300,6 +346,41 @@ public class DirectScraperTests
         Assert.Contains("seeMoreJobPostings/search", http.Requests[1].Url);
         Assert.Contains("start=60", http.Requests[1].Url);
         Assert.Contains("start=70", http.Requests[2].Url);
+    }
+
+    [Fact]
+    public async Task LinkedIn_scraper_slices_the_search_page_into_batches_of_ten()
+    {
+        static string Cards(int from, int count) =>
+            string.Concat(Enumerable.Range(from, count).Select(index =>
+                $"""
+                <li><div class="base-card base-search-card job-search-card" data-entity-urn="urn:li:jobPosting:{7000000000 + index}">
+                  <h3 class="base-search-card__title">Job {index}</h3>
+                  <h4 class="base-search-card__subtitle"><a href="https://de.linkedin.com/company/acme">Acme {index}</a></h4>
+                  <span class="job-search-card__location">Berlin, Germany</span>
+                  <time class="job-search-card__listdate" datetime="2026-05-01">today</time>
+                </div></li>
+                """));
+
+        var http = new FakeHttp(_ => new CrawlerHttpResult(200, $"<ul>{Cards(0, 60)}</ul>"));
+        var cache = new LinkedInSearchPageCache();
+        var scraper = new LinkedInBoardScraper(http, NullLogger.Instance, pageDelayMilliseconds: 0, searchPageCache: cache);
+
+        // A 10-job batch at the start of a 100-job term gets one slice of the 60-card search page,
+        // and the next batches take their slices from the page cache: the term still costs the
+        // same one page read while the desk fills batch by batch.
+        var first = await scraper.ScrapeAsync(new CrawlerSearchRequest { SearchTerm = "C#", ResultsWanted = 10, MaxResults = 100 });
+        var second = await scraper.ScrapeAsync(new CrawlerSearchRequest { SearchTerm = "C#", ResultsWanted = 10, MaxResults = 100, Offset = 10 });
+        var third = await scraper.ScrapeAsync(new CrawlerSearchRequest { SearchTerm = "C#", ResultsWanted = 10, MaxResults = 100, Offset = 20 });
+
+        Assert.Null(first.Error);
+        Assert.Equal(10, first.Jobs.Count);
+        Assert.Equal(10, second.Jobs.Count);
+        Assert.Equal(10, third.Jobs.Count);
+        Assert.Empty(first.Jobs.Select(job => job.Id).Intersect(second.Jobs.Select(job => job.Id)));
+        Assert.Empty(second.Jobs.Select(job => job.Id).Intersect(third.Jobs.Select(job => job.Id)));
+        Assert.Single(http.Requests);
+        Assert.Contains("/jobs/search?", http.Requests[0].Url);
     }
 
     [Fact]
@@ -638,6 +719,43 @@ public class DirectScraperTests
         Assert.Null(job.JobUrlDirect);
         // First page, then one detail read, then page 2 repeats the same card and stops.
         Assert.Equal(3, http.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Xing_scraper_slices_a_search_into_disjoint_batches()
+    {
+        // One search page of 8 easy-apply cards, then an empty page 2 (the end of the results).
+        // The batches of a term continue the same search through the shared state, so each one
+        // starts where the previous stopped: an offset counted in returned postings cannot land
+        // back on cards the previous batch already read (measured: 30 returned, 14 distinct).
+        var cards = string.Concat(Enumerable.Range(1, 8)
+            .Select(n => XingCard($"{100 + n}", $"Engineer {n}", "<button aria-label=\"Einfach bewerben\"></button>")));
+        var http = new FakeHttp(request => request.Url.Contains("/jobs/search")
+            ? (request.Url.Contains("page=1") ? new CrawlerHttpResult(200, cards) : new CrawlerHttpResult(200, "<html></html>"))
+            : new CrawlerHttpResult(200, XingPage(request.Url.Split('/').Last().Split('-')[0], true, "{\"__typename\":\"JobXingApplication\"}")));
+        var cache = new XingSearchCache(new FixedTimeProvider(Now));
+        var scraper = new XingBoardScraper(http, NullLogger.Instance, new FixedTimeProvider(Now), 0, cache);
+        var request = new CrawlerSearchRequest
+        {
+            SearchTerm = "C# .NET",
+            Location = "Berlin",
+            Sites = ["xing"],
+            ResultsWanted = 3,
+            EasyApplyOnly = true,
+        };
+
+        var first = await scraper.ScrapeAsync(request with { Offset = 0 });
+        var second = await scraper.ScrapeAsync(request with { Offset = 3 });
+        var third = await scraper.ScrapeAsync(request with { Offset = 6 });
+
+        var ids = first.Jobs.Concat(second.Jobs).Concat(third.Jobs).Select(job => job.Id).ToList();
+        Assert.Equal(8, ids.Count);
+        Assert.Equal(8, ids.Distinct().Count());
+        Assert.Equal(3, first.Jobs.Count);
+        Assert.Equal(2, third.Jobs.Count);
+        // The search page is read once for the whole term (plus the empty page 2 that ends it)
+        // and each job page once: the batches do not re-read anything.
+        Assert.Equal(10, http.Requests.Count);
     }
 
     private static string XingCard(string id, string title, string applyButton) => $$"""

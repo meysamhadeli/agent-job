@@ -29,6 +29,12 @@ shared database is still empty. `Storage:DatabasePath` overrides the DB path
 (Docker sets it to `App_Data/autojob.db`). Schema changes go through
 `Data/SchemaUpgrade.cs` (no EF migrations).
 
+`deployments/docker-compose.yml` bind-mounts that **same** host folder into the container
+(`${AGENTJOB_DATA_DIR:-${APPDATA}/AgentJob/App_Data}:/app/App_Data`), so a compose run shows
+exactly the workspaces, listings and settings of the local `dotnet run` / Electron run. There is
+no private volume any more: the SQLite file is shared, so only one API may write it at a time
+(stop the local API before `docker compose up`, or point `AGENTJOB_DATA_DIR` elsewhere).
+
 ## Commands (run from repo root)
 
 - Build: `dotnet build src/AgentJob.slnx --nologo -v:q`
@@ -64,7 +70,13 @@ Gotchas:
   `UrlApplication` + `applyUrl` = the employer's form, looked up through the page's
   `VisibleJob:<id>.<hash>` entity because the state also lists similar postings) say which.
   `EasyApplyOnly` keeps only the XING-native ones (a card that only links to the employer is
-  skipped before its page is read); the employer's `applyUrl` becomes `JobUrlDirect` →
+  skipped before its page is read). Because of that skipping, a batch offset cannot be a search
+  page offset: `XingSearchCache` (`Boards/XingSearchCache.cs`) holds one cursor per search
+  (search URL + easyApplyOnly + hoursOld, 10 min) that the batches of a term share — the search
+  page is read once, cards are read in order and the batch returns `Jobs.Skip(offset).Take(wanted)`.
+  Counting offsets by returned postings instead made the next batch land back on cards the
+  previous one had already walked (measured: "30 returned in 3 batches" but only 14 distinct jobs);
+  the employer's `applyUrl` becomes `JobUrlDirect` →
   `Listing.DirectUrl`, so Apply opens the employer's posting while XING-native listings Apply
   on the XING posting.
   Every board now records how a posting is applied to as `Listing.EasyApply` (`bool?`: true =
@@ -84,7 +96,20 @@ Gotchas:
   general settings' **Proxy** tab (`SettingsDialog.tsx` → `ProxyPanel.tsx`, stored as the
   `ProxyEnabled` / `ProxyList` app-setting rows, applied live through
   `CrawlerSettingsStore.ApplyProxies`, legacy `CrawlerSettings.proxies` only read as a
-  fallback). No proxy address is hardcoded anywhere; `ProxyPool` rotates the configured ones.
+  fallback). No proxy address is hardcoded anywhere; `ProxyPool` rotates the configured ones
+  and probes `https://www.linkedin.com/robots.txt` (not the guest search: a bare probe burns
+  one of the ~3 reads an address is allowed and can flag it) with the crawler's user agent.
+  `CrawlerProxy` builds every `WebProxy`: inside a container a loopback address
+  (`http://127.0.0.1:3129`, a VPN client's local port) is rewritten to
+  `host.docker.internal`, and `deployments/docker-compose.yml` maps that name
+  (`extra_hosts: host.docker.internal:host-gateway`) — without it the container dials its own
+  loopback and every request fails with "The proxy did not answer". The page lookups
+  (`LinkedInJobPageClient`, `JobPostingPageClient`, `CompanyWebsiteLogoClient`,
+  `ApplyUrlResolver`) go through `ProxyHttpClients`, which hands out one client per proxy
+  address and rotates per read, so descriptions and logos are not fetched over the exit the
+  board just throttled. A configured proxy list whose addresses all fail the check is never
+  bypassed for the direct connection (that is the blocked exit): the provider re-checks the
+  list a few times with a short pause and only then ends the batch with the proxy error.
 - Board search is throttled and rate-limit aware: `ScanService` asks **one board per
   call**, so every batch has one clear outcome: a returned batch is a `success` issue,
   a board failure is an `error` issue that names the reason in plain words
@@ -97,13 +122,18 @@ Gotchas:
   (`autojob.notificationSeen` in localStorage), and the dropdown is one scrollable
   LinkedIn-style feed with the newest rows on top (the live run with Retry now / Skip,
   then the last runs). The run's `IssuesJson` is written after every batch so the bell
-  updates while the scan runs.
+  updates while the scan runs. The run row's one-line tally reconciles the numbers:
+  `found` (postings the board returned) · `new` (listings kept) · `strong` ·
+  `dropped` (off-topic keyword filter, below the save score, over the results limit;
+  `ScanRun.DroppedCount`) · `merged` (duplicates folded into the best match;
+  `ScanRun.MergedCount`), so a scan whose feed is smaller than the raw count says why
+  without opening the issues below it.
   Default boards are `linkedin` + `indeed` (LinkedIn guest search answers 429 quickly
   on a residential IP). Proxies are optional and set in **Settings → Proxy** (the app
   always bypasses the OS proxy): when enabled, each search leaves through the next
   proxy address.
-  A term is crawled in **small batches** (`Crawler:LinkedInResultsPerRequest`,
-  50 jobs = one search-page read plus about four `seeMoreJobPostings` pages), and
+  A term is crawled in **small batches** (`Crawler:JobsPerBatch`, 10 = one
+  search-page read on every board), and
   `ScanService` keeps paging the same term up to its `SourceOptions.ResultsPerTerm`
   target (1000). Every batch is written to the feed right after it returns, so the desk
   fills while the scan still runs (the web UI polls `getWorkspace` + `listListings`
@@ -111,39 +141,83 @@ Gotchas:
   whole term. The report keeps **one** success row per board and term with the running
   total ("400 jobs returned in 8 batches."), not one row per batch. Clearing the old
   feed is silent (logged only, no info issue).
-  Batches of one term run **in parallel** (`Crawler:BatchParallelism`, 1–10, default 4;
-  `ScanService.SearchBatchAsync` asks offsets `offset`, `offset + pageSize`, … at once):
-  Indeed runs all of them side by side, while the rate-limited boards (LinkedIn, XING)
-  only do when proxies are configured and never run more batches at once than proxy
-  addresses (`WaitsOutRateLimits` → `min(BatchParallelism, proxies)`, 1 without
-  proxies). A batch that comes back short (`BoardJobCount`) ends the term even when a
-  sibling batch filled its page, and the report counts the parallel group as N batches.
+  On LinkedIn the batch at `offset 0` reads the public search page (up to 60 cards in one
+  request) but returns only its 10-job slice (`request.ResultsWanted`); the rest stays in
+  `LinkedInSearchPageCache` (10 min, shared by the provider) and the next batches of the term
+  take their slices from there without a request, so a 100-job term costs the same 5 page reads
+  (`60 + 4 × 10`) while the feed fills batch by batch. A term is therefore fetched as
+  100 = 10 × 10 batches, each saved to the feed as it arrives.
+  Batches of one term always run **one after another** on every board: no board gets two
+  search calls at once (`ScanService.SearchBatchAsync` asks a single request, and there is
+  no parallel-batch option any more — parallel calls only burn a board's per-address quota
+  faster and answer HTTP 429 sooner). A batch that comes back short (`BoardJobCount`) ends
+  the term, and the report counts every batch the term returned.
   Measured board limits drive the pacing (`CrawlerOptions.Paced` adds a random 0-35 %
   on top of every minimum gap, because a fixed cadence reads as a bot): Indeed has no
-  rate limit, XING needs a short page gap, LinkedIn answers 429 after a burst
-  and clears in about a minute (retry pauses 30 s then 60 s,
-  `RateLimitCooldownMinutes` 3 — measured: LinkedIn guest search hands out ~100 jobs
-  per ~3-minute window from one IP). `Crawler:UserAgent` (a current desktop Chrome) is
-  sent on every board request. A throttled board is paused, not dropped: `ScanService`
-  waits out the cooldown (`WaitForBoardCooldownAsync`, the desk shows the countdown
-  with Retry now / Skip) and asks the same batch again from the same offset (only while
-  `RateLimitRetryCount` allows retries — with 0 the board is left alone for the run and
-  the cooldown is just written down for the next scan).
-  The LinkedIn scraper (`Features/Crawler/Boards/LinkedInBoardScraper.cs`) is what keeps a
-  LinkedIn batch from 429ing in the first place: the guest search endpoint is limited
-  per IP and measured without a session about **eight pages (~80 jobs) a minute** pass
-  before the ninth answers 429. The scraper therefore keeps the session cookies
-  (`ClearCookies: false`) and sends a `referer` of the jobs search page, which measured
-  raised the burst to 12+ consecutive pages at ~8 s spacing, and it waits
-  `Crawler:LinkedInSearchPageDelayMilliseconds` (7000 ms) plus `Paced`'s 0-35 % jitter
-  between guest search pages (the wait also applies before a batch's first page, which
-  spaces the terms apart since each term is its own scraper instance).
-  `BoardsCrawlerSearchProvider` holds ONE `CrawlerHttpSession` per proxy set + user
-  agent (`HttpFor`), so the cookie jar survives between the batches of a scan. A page
-  that still answers 429/403, times out or comes back with no job cards (LinkedIn's
-  soft block page) is asked again after `throttleDelaySeconds` × attempt
-  (`MaxPageThrottleRetries` 4, per page — one throttled page must not spend the
-  retries of the page after it), and the jobs read so far are kept either way.
+  rate limit, XING needs a short page gap, LinkedIn answers 429 after a small burst.
+  `Crawler:UserAgent` (a current desktop Chrome) is sent on every board request. A
+  refused batch is **never dropped**: `ScanService` waits out the cooldown
+  (`WaitForBoardCooldownAsync`, the desk shows the countdown with Retry now / Skip) and
+  asks the same batch again from the same offset, and the cooldown grows with every pass
+  that delivered nothing (`BackOffBoardCooldown`: `RateLimitCooldownMinutes` x 2^(pass-1),
+  cap 15 min; LinkedIn's 429 clears within about a minute, the number the jobspy project
+  documents) so a real penalty on the exit address is not poked every minute — the report
+  then suggests a proxy in Settings → Proxy. Only `RateLimitRetryCount` 0 (or the user's
+  Skip) leaves a board alone for the run, and the cooldown is written down for the next
+  scan. A cooldown saved by an earlier scan is **waited out** by the next scan's first batch
+  (the desk can cut it short with Retry now / Skip) instead of dropping the board for the
+  whole run, so a scan never comes back empty just because the previous one ended on a 429.
+  A retry pause grows geometrically per attempt (`RateLimitRetryDelaySeconds` x 2^(attempt-1):
+  30 s, 60 s, 120 s) and the scan-level retry is skipped when the pacer already recorded a
+  refusal (`pacer.IsBlocked()`), so the pacer's pause and the scan's pause never stack into a
+  multi-minute stall.
+  LinkedIn's rate limit is per exit address and shared by the guest search and the guest
+  posting fragment: measured, about **three reads in a row pass, the fourth answers
+  HTTP 429**, a refused read stays refused for ~30 s (about a minute after a heavier
+  burst), the 429 has **no `Retry-After`** and its body is a Cloudflare challenge page,
+  and parallel readers made it far worse (25 % pass rate, then an hours-long block).
+  Jobspy's rule is the same: "LinkedIn rate limits bursts of requests with a 429, which
+  clears within about a minute. Use proxies for larger searches."
+  `Features/Listings/LinkedInPagePacer.cs` is the control loop that follows from it: an
+  AIMD learner **per exit address** (the direct connection or one proxy), one read in
+  flight at a time per address, gap starting from `Crawler:LinkedInPageDelayMilliseconds`
+  (8000 ms), **x0.85 after every 3 reads that pass** once the gap is at or below the
+  configured one, **x0.7 on every passing read** while it sits above it (a gap a refusal
+  doubled is the tail of a block, not a learned limit), **x2 on every 429 plus a pause of
+  at least 30 s** (the measured refusal window; a shorter pause retries into the same
+  block and doubles the gap again), honouring a longer `Retry-After`, floor 2 s, ceiling
+  60 s. The
+  pacer is a DI singleton: `LinkedInBoardScraper` (guest search, paced when the proxies do
+  not rotate) and `ScanService` (listing page reads and the background polish) take their
+  turn in the same learner, so the search stops burning the page reads' share of the
+  quota. The learned gap of the direct address is written to the
+  `LinkedInPageGapMilliseconds` app-setting row at the end of a scan/polish and restored
+  on the next run (capped at 2 x the configured gap, so a gap learned during a long block
+  cannot lock the next run at 60 s).
+  The scraper keeps the session cookies (`ClearCookies: false`) and sends **no** `referer`:
+  measured, `referer: https://www.linkedin.com/jobs/search` alone turns a passing read into
+  HTTP 999. A 429 answer hands out the session cookies (bcookie, lidc, JSESSIONID) and the
+  next read that replays them answers 200 with the job cards, while a fresh jar is refused
+  again, so the jar is kept across a 429/403/timeout; only HTTP 999 drops it
+  (`ICrawlerHttp.ResetCookies`), because its body is the bot-check page that sets
+  `trkCode` / `trkInfo`. Alongside the pacer it keeps its own fallback (`pageDelay` from
+  `Crawler:LinkedInSearchPageDelayMilliseconds` 7000 ms plus `Paced` jitter) for the
+  rotating-proxy case. `BoardsCrawlerSearchProvider` holds ONE `CrawlerHttpSession` per
+  proxy set + user agent (`HttpFor`), so the cookie jar survives between the batches of a
+  scan; the session retries inside itself only when the proxies rotate to a new address
+  (`Rotates`), one address never gets three unpaced attempts. A page that still answers
+  429/403/999, times out or comes back with no job cards (LinkedIn's soft block page) is
+  asked again after the pacer's pause (`MaxPacedPageThrottles` 1 per page; the jobs read
+  so far are kept either way). HTTP 999 is LinkedIn's block code for a replayed bot-check
+  cookie or a flagged address: it is treated like a 429, but it is the one code that drops
+  the cookie jar (`ICrawlerHttp.ResetCookies`), since the 429 cookies are what make the
+  next read pass. When the address is still
+  blocked after that retry the scraper ends the batch instead of falling into
+  `seeMoreJobPostings` (a read into the same block), and the scan asks the same offset again
+  after the board cooldown. After `MaxEmptyBoardPasses` (3) cooldown waits in a row that
+  deliver nothing, the board is left alone for the rest of the run (error row, proxy hint,
+  cooldown saved for the next scan) so a blocked address cannot hold a scan for its whole
+  budget.
   The first page of a batch comes from the public **jobs search page**
   (`/jobs/search?...&start=0`), which answers with **60 cards in one request** in the
   same order as the first six `seeMoreJobPostings` pages (measured); the scraper parses
@@ -164,39 +238,51 @@ Gotchas:
   shows logos, full text and match scores while the scan still runs — a stopped or
   interrupted scan never leaves raw previews behind. The per-scan lookup budgets
   (`LookupBudget`: company pages, company websites, description pages) are shared by all
-  batch steps; a live batch's apply-page lookup is capped to 20 s / 40 requests
+  batch steps; a live batch's apply-page lookup is capped to 5 s / 10 requests
   (`ScanService.ScanApplySeconds` / `ScanApplyRequests`) and `ApplyUrlResolver.FillAsync`
   cancels its in-flight lookups when its window closes, so a slow employer site cannot
-  stall the search by minutes (the background polish still has the full allowance); the LinkedIn job page allowance (`MaxDetailsPerRun` pages and
-  `LinkedInPageBudgetSeconds`) applies per batch, reads are paced across batches
-  (`BatchEnrichment.LinkedInPageLastCall`) and listings a batch did not reach wait in
-  `LinkedInPending` for the next one. The pages of one batch are read **side by side**
-  (`Crawler:BatchParallelism` readers, cap `MaxLinkedInPageReaders` 6) through a slot
-  gate that keeps the aggregate pacing the same as the single-read order
-  (`LinkedInPageDelayMilliseconds` ÷ readers, jittered by `Paced`): the wall clock drops
-  to the read latency instead of the sum of all reads without pushing the board harder
-  (a 100-job LinkedIn run measured 4.7 min instead of never finishing). The stage says so
-  ("Reading LinkedIn listing pages (7 of 10) — 5 at a time"); a 429 stops new reads, the
-  ones in flight finish, and the block counts once per batch.
+  stall the search by minutes (the background polish still has the full allowance); the
+  LinkedIn job page allowance (`MaxDetailsPerRun` pages and `LinkedInPageBudgetSeconds`)
+  applies per batch and listings a batch did not reach wait in `LinkedInPending` for the
+  next batch. The reads are **sequential through the pacer** (parallel readers measured
+  far more 429s) and happen **during the scan**: a batch reads its pages as long as the
+  page budget window is open and one read still fits in it, the stage says "Reading
+  LinkedIn listing pages (7 of 10)", and two refused reads end the step — so a card
+  arrives with its description instead of the desk sitting on "Finishing" afterwards.
+  What is left over is read by the
+  background polish, which runs the same pacer with `patient: true` and a 60-minute page
+  budget per chunk: a refused listing goes back to the end of the queue and is asked
+  again after the pacer's pause, and it saves after every page so the desk fills while
+  the polish runs. Three refused reads in a row (without one page coming back) end the
+  chunk (`PatientBlockLimit`): the address is blocked beyond a normal window, so the
+  listings stay unfinished and the next scan asks again instead of the ribbon spinning
+  for its whole hour — the listings themselves are the queue (an unfinished listing
+  still misses its logo or a structured description, which is what `NeedsPolish` and
+  `ResumePolishAsync` look for, so it survives app restarts).
   `LinkedInJobPageClient` reads the public guest
   posting fragment (`/jobs-guest/jobs/api/jobPosting/{id}`, ~1 s, same markup as the job
   page) and falls back to `/jobs/view/{id}`; a 429 keeps its `Retry-After` on the result.
-  A 429 pauses the page reads for the
-  cooldown (`EnrichLinkedInAsync` waits it out, then continues with the next batch);
-  after 3 blocks (`MaxLinkedInPageBlocks`) the page reads are left alone for the rest of
-  the run. The scan report keeps one "stopped reading LinkedIn pages" note per budget.
-  The guest posting fragment answers about one read per 6 s per IP for a long stretch
-  before it starts blocking (measured; the block clears in about a minute), so the
-  background polish runs `EnrichLinkedInAsync` with `patient: true`: it pauses the
-  cooldown on a 429, asks the same listing again, starts at a 6 s gap and widens it 1.5×
-  per block (cap 20 s), up to `MaxPolishPagePauses` pauses, with a 60-minute page budget
-  per chunk — the search itself never waits like that, it leaves the rest to the polish.
+  A page 429 no longer touches the board cooldown (that stays for the guest search): the
+  pacer pauses the bucket and the read is queued. The scan report keeps one "refused N of
+  M listing page reads" note per budget. When the headless lookup browser is not
+  installed (the Docker image ships no Chromium) or its Playwright driver cannot start,
+  `HeadlessBrowser` fails fast and remembers it for 10 min (`HeadlessBrowser.Installed` /
+  `CanLaunch`), so the browser fallback costs one quick try instead of a launch timeout
+  per page.
   `RecoverInterruptedAsync` and the end of every scan start `PolishWorkspaceAsync` in
   the background for listings that still miss a score, a company picture or a readable
   description, so an unfinished feed heals itself without a new scan (cancelled as soon
   as a scan starts). The polish scores every card before any page is read, then works
   through the listings from the best match down, so the top of the desk completes first,
-  and it scores a card again after its page replaced the preview text.
+  and it scores a card again after its page replaced the preview text. The notes the
+  finish pass collects (HTTP 429, lookup budgets) are appended to the last scan run
+  (`AppendRunIssuesAsync`), so the notification bell states what happened instead of only
+  the log carrying it.
+  Every notification row about a rate limit is **red and names HTTP 429**: the backend
+  messages say `HTTP 429` ("answered HTTP 429 to 3 listing page reads in a row — this exit
+  address is blocked, so 19 unfinished listings wait for the next scan"), and the web
+  falls back to a red row plus an appended `(HTTP 429)` for notes stored by an earlier
+  build (`RATE_LIMIT_TEXT` in `App.tsx`). A plain note stays grey, a result row green.
   `IsThrottleMessage` counts a stalled/timed-out read
   as a throttle too (LinkedIn throttles by stalling as well as by 429), and one board
   has at most one countdown row (`ClearBoardWaitIssues`). A throttle with no cooldown
@@ -218,11 +304,13 @@ Gotchas:
   experience_range, company_rating, company_reviews_count, vacancy_count,
   work_from_home_type`) is fully mapped by `CrawlerJob`.
   The Settings dialog's **Job crawler** tab (`SettingsDialog.tsx` →
-  `CrawlerPanel.tsx`) holds the crawler controls — LinkedIn jobs per batch
-  (`LinkedInResultsPerRequest`), LinkedIn delay between pages
-  (`LinkedInSearchPageDelayMilliseconds`), rate-limit retries, first pause, board
-  cooldown and the LinkedIn job-page budget — with "Use recommended defaults"
-  (`CrawlerDefaults` from appsettings). The workspace dialog's "Where to search"
+  `CrawlerPanel.tsx`) holds the crawler controls — jobs per batch (`JobsPerBatch`,
+  board neutral), rate-limit retries, board cooldown and the LinkedIn job-page budget —
+  with "Use recommended defaults"
+  (`CrawlerDefaults` from appsettings). The LinkedIn gap between search pages
+  (`Crawler:LinkedInSearchPageDelayMilliseconds`) and the first pause after a 429
+  (`Crawler:RateLimitRetryDelaySeconds`, 30 s, doubling per retry) are backend-only
+  tuning in appsettings and are not editable in the desk. The workspace dialog's "Where to search"
   section holds the job boards, "Posted within" and "Results per term"; the
   "Easy apply only" toggle (`#ws-easy-apply`, "Easy apply" row) sits at the end of the
   "What fits" section; job type and remote
@@ -251,23 +339,35 @@ Manual apply with autofill:
 
 1. Scan finds listings; each workspace has `SourceOptions` (boards, terms,
    `Description` (free-text "describe the job you want"), location,
-   `ResultsPerTerm` (per term per board, default 1000, max 2000; one batch call
-   fetches the whole term), `HoursOld`, `RemoteOnly`, `EasyApplyOnly`,
+   `ResultsPerTerm` (the **cap of the desk**: the scan keeps at most that many
+   listings, default 1000, max 2000; every keyword is still searched for up to
+   that many — keywords are alternatives, so two of them can overshoot — and the
+   batch that crosses the limit is trimmed, `ScanService` `resultsLimit` /
+   `droppedOverLimit`, reported as "N listings were not kept: the scan reached the
+   limit of M results."; the dialog labels it "Results per scan"),
+   `HoursOld`, `RemoteOnly`, `EasyApplyOnly`,
    `JobType`, `IndeedCountry`, `MaxDetailsPerRun` (LinkedIn job pages one batch may
    read for logo, description, posting age and applicants, default and maximum 100 — a
    batch is at most 50 jobs, so the default covers all of it; LinkedIn previews carry
    none of them, and `Crawler:LinkedInPageBudgetSeconds` 360 per batch with
-   `LinkedInPageDelayMilliseconds` 3000 is what stops the step earlier; what a batch
+   `LinkedInPageDelayMilliseconds` 8000 is what stops the step earlier; what a batch
    does not reach is read with the next batch; not edited in the dialog: the backend
    default is the best value), and up to `MaxTerms = 20`
    search terms. The scan plan is **only** what the user typed: `Terms` split one
    by one — no AI terms, no local-language or CV expansions, no proven-term
    additions (`ScanService.ExecuteRunAsync` and `ResolveTerms`). The description
    becomes the terms only when the keyword box is empty, and roles/goal are the
-   last fallback. After searching, `ScoreEngine.MatchesTitleOrDescription` drops a
-   new listing whose title and posting text mention none of the typed keywords or
-   description phrases (a preview without text is kept, since the board matched
-   it), and the run reports how many were dropped.
+   last fallback. Keywords are **alternatives (OR)**: `SearchQueryPlanner.ListSeparators`
+   splits a typed keyword on comma, semicolon, pipe, slash, newline **and dash**
+   (`"C#, .NET"` and `"C#-.NET"` both become two board searches), and the keyword
+   filter keeps a posting when **any** word of the keyword shows up
+   (`ScoreEngine.MatchesTitleOrDescription` → `MatchesAnyToken`, so `"C# .NET"`
+   keeps an ad that only says `C#`), while the exclusion keywords stay AND inside
+   one keyword and OR across the list. After searching,
+   `ScoreEngine.MatchesTitleOrDescription` drops a new listing whose title and
+   posting text mention none of the typed keywords or description phrases (a
+   preview without text is kept, since the board matched it), and the run reports
+   how many were dropped.
    Per-term yield is capped by the board, not us: Indeed reports ~800-1000
    postings per query at most and only ~360 for `C#` in Germany over 30 days.
    There is **no** distance option (removed on purpose).
@@ -464,6 +564,16 @@ Removed / do not resurrect:
   `npm run dist` in `src/AgentJob.Desktop` (rebuilds renderer from the web app,
   publishes the API, rebuilds the installer) and verify both surfaces. Never
   implement desktop-only UI behavior or fork the React components.
+- **When the user asks for the app to be run, the AI runs it itself in the live
+  browser** — in VS Code Copilot: start the API and web dev servers (or
+  `docker compose`) from the terminal, then open the app in Copilot's live
+  browser (`http://localhost:5173`, `open_browser_page`) and verify the UI there
+  with the browser tools (read the page, click, screenshot). Never ask the user
+  to start it, never treat curl/API/log output alone as a UI check, and never
+  report a change as verified without running it in the browser.
+- **Update order: web first, then desktop.** After every frontend change, run
+  `npm run dist` in `src/AgentJob.Desktop` as part of the same task so the
+  desktop app is never behind the web app.
 - Terse, direct code; no comment noise. Comments explain non-obvious reasons
   (rate limits, workarounds) in plain sentences.
 - Sensitive values: never print API keys from `/api/settings` or DB rows.

@@ -11,6 +11,12 @@ namespace AgentJob.Api.Features.Listings;
 /// </summary>
 public sealed class LinkedInPageBrowser(HeadlessBrowser browser, ILogger<LinkedInPageBrowser> logger)
 {
+    /// <summary>
+    /// True when the headless browser can take a page read right now. False in the Docker image
+    /// (no Chromium), where a blocked LinkedIn request cannot be read at all.
+    /// </summary>
+    public bool CanRead => browser.CanLaunch;
+
     public async Task<string?> FetchHtmlAsync(string url, CancellationToken cancellationToken = default)
     {
         IPage? page = null;
@@ -48,7 +54,13 @@ public sealed class LinkedInPageBrowser(HeadlessBrowser browser, ILogger<LinkedI
                 url, page.Url, await page.TitleAsync(), content.Length);
             return content;
         }
-        catch (Exception error) when (error is PlaywrightException or TimeoutException or InvalidOperationException)
+        catch (InvalidOperationException error)
+        {
+            // No Chromium build (or a driver that cannot start): the lookup is skipped, not retried.
+            logger.LogDebug("LinkedIn page {Url} skipped: {Error}", url, error.Message);
+            return null;
+        }
+        catch (Exception error) when (error is PlaywrightException or TimeoutException)
         {
             logger.LogWarning(error, "LinkedIn page {Url} could not be read in the automation browser", url);
             return null;

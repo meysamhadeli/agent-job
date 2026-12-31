@@ -42,6 +42,10 @@ public sealed class ScanRun
     public int FoundCount { get; set; }
     public int NewCount { get; set; }
     public int StrongMatchCount { get; set; }
+    /// <summary>Postings the scan dropped without keeping: off-topic, under the save score or over the results limit.</summary>
+    public int DroppedCount { get; set; }
+    /// <summary>Duplicates merged into the best listing of the same role.</summary>
+    public int MergedCount { get; set; }
     public int RequestsCount { get; set; }
     public string TermsJson { get; set; } = "[]";
     public string IssuesJson { get; set; } = "[]";

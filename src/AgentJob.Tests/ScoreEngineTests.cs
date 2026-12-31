@@ -34,6 +34,23 @@ public class ScoreEngineTests
         new(title, company, location, description, isRemote, "fulltime", jobLevel, posted ?? Today, min, max, currency);
 
     [Fact]
+    public void Keyword_filter_keeps_a_posting_that_names_any_word_of_the_keyword()
+    {
+        // Keywords are alternatives (OR): "C# .NET" must keep an ad that only says C# and one that
+        // only says .NET, while an ad that names neither stays out.
+        string[] keywords = ["C# .NET"];
+        static ListingText Ad(string title, string description) =>
+            new(title, "ACME", "Berlin, Germany", description, false, "fulltime", null, Today, null, null);
+        var onlyCSharp = Ad("Senior C# Developer", "Backend services in C#.");
+        var onlyDotnet = Ad("Senior .NET Entwickler", "Web APIs with .NET 9.");
+        var unrelated = Ad("Sales Manager", "You sell our products.");
+
+        Assert.True(ScoreEngine.MatchesTitleOrDescription(onlyCSharp, keywords));
+        Assert.True(ScoreEngine.MatchesTitleOrDescription(onlyDotnet, keywords));
+        Assert.False(ScoreEngine.MatchesTitleOrDescription(unrelated, keywords));
+    }
+
+    [Fact]
     public void Perfect_listing_scores_high()
     {
         var result = _engine.Score(Listing(), Profile().Normalized(), Today);

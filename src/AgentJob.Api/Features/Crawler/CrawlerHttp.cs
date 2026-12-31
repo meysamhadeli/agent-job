@@ -15,7 +15,8 @@ public sealed record CrawlerHttpRequest(
     bool ClearCookies = false,
     bool AllowAutoRedirect = true);
 
-public sealed record CrawlerHttpResult(int StatusCode, string Body, string? Error = null, string? FinalUrl = null);
+public sealed record CrawlerHttpResult(int StatusCode, string Body, string? Error = null, string? FinalUrl = null,
+    string? Proxy = null, TimeSpan? RetryAfter = null);
 
 /// <summary>HTTP transport of one board scraper.</summary>
 public interface ICrawlerHttp
@@ -23,7 +24,20 @@ public interface ICrawlerHttp
     /// <summary>True when more than one distinct proxy is configured; the scraper skips its page pause then.</summary>
     bool Rotates { get; }
 
+    /// <summary>
+    /// The exit address every request of this transport uses ("" for the direct connection, one
+    /// proxy address otherwise). Empty when the proxies rotate, since then each request leaves
+    /// through a different one.
+    /// </summary>
+    string Address => "";
+
     Task<CrawlerHttpResult> SendAsync(CrawlerHttpRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Drops the session cookies: LinkedIn answers HTTP 999 when a bot-check cookie is replayed,
+    /// so a refused request starts over with a clean jar.
+    /// </summary>
+    void ResetCookies() { }
 }
 
 /// <summary>
@@ -40,11 +54,27 @@ public sealed class CrawlerHttpSession(
     private const int MaxAttempts = 3;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
 
-    private readonly CookieContainer _cookies = new();
+    private CookieContainer _cookies = new();
     private readonly ConcurrentDictionary<(string Proxy, bool Cookies, bool Redirect), HttpClient> _clients = new();
     private int _proxyIndex = -1;
 
     public bool Rotates => proxies.Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1;
+
+    public void ResetCookies()
+    {
+        _cookies = new CookieContainer();
+        foreach (var key in _clients.Keys.Where(key => key.Cookies).ToList())
+            if (_clients.TryRemove(key, out var client)) client.Dispose();
+    }
+
+    public string Address
+    {
+        get
+        {
+            var distinct = proxies.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            return distinct.Count == 1 ? distinct[0] : "";
+        }
+    }
 
     public async Task<CrawlerHttpResult> SendAsync(CrawlerHttpRequest request, CancellationToken cancellationToken = default)
     {
@@ -56,6 +86,7 @@ public sealed class CrawlerHttpSession(
             try
             {
                 result = await SendOnceAsync(request, proxy, cancellationToken);
+                result = result with { Proxy = proxy };
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -72,7 +103,9 @@ public sealed class CrawlerHttpSession(
                 lastError = proxy is null
                     ? $"Max retries exceeded (connection failed: {error.Message})"
                     : $"ProxyError: Unable to connect to proxy {proxy}: {error.Message}";
-                if (proxies.Count > 0 && attempt < MaxAttempts - 1)
+                // Only a rotating proxy set gives the next attempt another address: retrying the
+                // same dead one right away would only fail again.
+                if (Rotates && attempt < MaxAttempts - 1)
                 {
                     logger?.LogDebug("Board request through proxy {Proxy} failed: {Error}", proxy, error.Message);
                     continue;
@@ -83,12 +116,12 @@ public sealed class CrawlerHttpSession(
             if (result.Error is not null)
             {
                 lastError = result.Error;
-                if (proxies.Count > 0 && attempt < MaxAttempts - 1) continue;
+                if (Rotates && attempt < MaxAttempts - 1) continue;
                 return result;
             }
 
             var retryable = result.StatusCode == 429 || (result.StatusCode == 403 && proxies.Count > 0);
-            if (retryable && proxies.Count > 0 && attempt < MaxAttempts - 1)
+            if (retryable && Rotates && attempt < MaxAttempts - 1)
             {
                 // A rotating proxy gives the next attempt a new exit address.
                 logger?.LogDebug("Board answered HTTP {Code} through proxy {Proxy}; retrying on the next proxy", result.StatusCode, proxy);
@@ -146,7 +179,9 @@ public sealed class CrawlerHttpSession(
             (int)response.StatusCode,
             body,
             null,
-            response.RequestMessage?.RequestUri?.ToString());
+            response.RequestMessage?.RequestUri?.ToString(),
+            proxy,
+            response.Headers.RetryAfter?.Delta);
     }
 
     /// <summary>
@@ -166,27 +201,12 @@ public sealed class CrawlerHttpSession(
                 MaxAutomaticRedirections = 5,
                 UseCookies = useCookies,
                 CookieContainer = useCookies ? _cookies : new CookieContainer(),
-                Proxy = proxy is null ? SystemProxySwitch.Instance : BuildProxy(proxy),
+                Proxy = proxy is null ? SystemProxySwitch.Instance : CrawlerProxy.For(proxy),
                 UseProxy = true,
                 ConnectTimeout = TimeSpan.FromSeconds(6),
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             };
             return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
         });
-    }
-
-    private static WebProxy BuildProxy(string value)
-    {
-        var text = value.Contains("://", StringComparison.Ordinal) ? value : "http://" + value;
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri)) return new WebProxy(value);
-        var proxy = new WebProxy(uri);
-        if (!string.IsNullOrEmpty(uri.UserInfo))
-        {
-            var parts = uri.UserInfo.Split(':', 2);
-            proxy.Credentials = new NetworkCredential(
-                Uri.UnescapeDataString(parts[0]),
-                parts.Length > 1 ? Uri.UnescapeDataString(parts[1]) : "");
-        }
-        return proxy;
     }
 }

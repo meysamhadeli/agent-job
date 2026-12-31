@@ -1,5 +1,6 @@
 using System.Net;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AgentJob.Api.Features.Crawler;
 
@@ -11,11 +12,16 @@ namespace AgentJob.Api.Features.Crawler;
 public sealed class ProxyPool(
     ILogger<ProxyPool>? logger = null,
     Func<string, CancellationToken, Task<bool>>? probe = null,
-    TimeProvider? clock = null)
+    TimeProvider? clock = null,
+    IOptions<CrawlerOptions>? options = null)
 {
-    /// <summary>The LinkedIn guest search: the request every proxy has to answer for a batch to work.</summary>
-    public const string ProbeUrl =
-        "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=test&location=Germany&start=0";
+    /// <summary>
+    /// A cheap LinkedIn page behind the same HTTPS tunnel the board search uses. The guest search
+    /// endpoint is deliberately avoided: a bare probe would spend one of the ~3 reads an exit
+    /// address is allowed before it answers 429, and it can get the address flagged with LinkedIn's
+    /// bot-check cookie (HTTP 999) right before the scan asks it for jobs.
+    /// </summary>
+    public const string ProbeUrl = "https://www.linkedin.com/robots.txt";
 
     /// <summary>How long one health check is reused before the proxies are asked again.</summary>
     public static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(10);
@@ -24,7 +30,8 @@ public sealed class ProxyPool(
     private const int ProbeConcurrency = 24;
 
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private readonly Func<string, CancellationToken, Task<bool>> _probe = probe ?? ProbeAsync;
+    private readonly Func<string, CancellationToken, Task<bool>> _probe =
+        probe ?? ((p, ct) => ProbeAsync(p, ct, options?.Value.UserAgent));
     private readonly object _gate = new();
     private readonly Dictionary<string, DateTimeOffset> _dead = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<string> _healthy = [];
@@ -142,24 +149,29 @@ public sealed class ProxyPool(
         return null;
     }
 
-    private static string HostOf(string proxy)
-    {
-        var text = proxy.Contains("://", StringComparison.Ordinal) ? proxy : "http://" + proxy;
-        return Uri.TryCreate(text, UriKind.Absolute, out var uri) ? uri.Host : "";
-    }
+    private static string HostOf(string proxy) => CrawlerProxy.HostOf(proxy);
 
-    /// <summary>Asks the LinkedIn guest search through one proxy: the same request a search batch sends.</summary>
-    private static async Task<bool> ProbeAsync(string proxy, CancellationToken cancellationToken)
+    /// <summary>Asks LinkedIn through one proxy: the same kind of request a search batch sends.</summary>
+    private static async Task<bool> ProbeAsync(string proxy, CancellationToken cancellationToken, string? userAgent = null)
     {
         try
         {
             using var handler = new SocketsHttpHandler
             {
-                Proxy = ProxyFor(proxy),
+                Proxy = CrawlerProxy.For(proxy),
                 UseProxy = true,
                 ConnectTimeout = TimeSpan.FromSeconds(4),
             };
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
+            // The browser fingerprint of a board request: a bare client agent is what the bot
+            // wall answers, and that answer flags the whole exit address for a while.
+            var agent = userAgent;
+            if (!string.IsNullOrWhiteSpace(agent))
+                client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", agent);
+            client.DefaultRequestHeaders.TryAddWithoutValidation(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
             using var response = await client.GetAsync(ProbeUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             // Any answer proves the proxy reaches the internet. A 429/403 is the board's rate limit
             // or bot wall, not a dead proxy: dropping the address for that would leave a scan without
@@ -170,20 +182,5 @@ public sealed class ProxyPool(
         {
             return false;
         }
-    }
-
-    private static WebProxy ProxyFor(string value)
-    {
-        var text = value.Contains("://", StringComparison.Ordinal) ? value : "http://" + value;
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri)) return new WebProxy(value);
-        var proxy = new WebProxy(uri);
-        if (!string.IsNullOrEmpty(uri.UserInfo))
-        {
-            var parts = uri.UserInfo.Split(':', 2);
-            proxy.Credentials = new NetworkCredential(
-                Uri.UnescapeDataString(parts[0]),
-                parts.Length > 1 ? Uri.UnescapeDataString(parts[1]) : "");
-        }
-        return proxy;
     }
 }

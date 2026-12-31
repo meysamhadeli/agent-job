@@ -98,6 +98,8 @@ public static class SchemaUpgrade
         await EnsureColumnAsync(db, "Listings", "VacancyCount", "INTEGER NULL", cancellationToken);
         await EnsureColumnAsync(db, "Listings", "EasyApply", "INTEGER NULL", cancellationToken);
         await EnsureColumnAsync(db, "Listings", "ApplyUrlCheckedAt", "INTEGER NULL", cancellationToken);
+        await EnsureColumnAsync(db, "ScanRuns", "DroppedCount", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
+        await EnsureColumnAsync(db, "ScanRuns", "MergedCount", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
         await db.Database.ExecuteSqlRawAsync(
             """
             CREATE TABLE IF NOT EXISTS "CompanyLogos" (

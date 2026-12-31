@@ -34,10 +34,14 @@ public sealed class ScanService(
     CompanyLogoService? companyLogos = null,
     DescriptionHealService? descriptions = null,
     ApplyUrlResolver? applyUrls = null,
-    ProxyPool? proxyPool = null)
+    ProxyPool? proxyPool = null,
+    LinkedInPagePacer? pagePacer = null)
 {
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _active = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _rateLimitedUntil = new(StringComparer.OrdinalIgnoreCase);
+    // One pacer for every LinkedIn listing-page read of the process: the search's batch reads and
+    // the background polish share the learned gap, so neither of them pushes the board past it.
+    private readonly LinkedInPagePacer pacer = pagePacer ?? new LinkedInPagePacer(time, crawlerOptions);
     // A paused scan wakes up when the user asks for the retry now; a skipped board is left alone
     // for the rest of the run instead of being asked again at the end of the pause.
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _retrySignals = new();
@@ -318,6 +322,12 @@ public sealed class ScanService(
             var found = 0;
             var activeSites = sites.ToList();
             var stopSearching = false;
+            // The desk keeps at most this many listings. Every keyword is searched up to the same
+            // number (an alternative, so two keywords can carry the feed past what was asked
+            // for); the batch that crosses the limit is trimmed so the desk ends up with exactly
+            // the count in the settings.
+            var resultsLimit = options.ResultsPerTerm;
+            var droppedOverLimit = 0;
             // A board that fails once (timeout, DNS hiccup) is retried on the next term; only
             // several failures in a row, or a rate limit, drops it for the rest of the run.
             var boardFailures = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -343,29 +353,17 @@ public sealed class ScanService(
 
             // Skip boards that recently rate limited us instead of immediately hitting them again.
             // The cooldown is also saved in the database, so a scan started right after an app
-            // restart still knows the board is resting instead of walking into another 429.
+            // restart still knows the board is resting instead of walking into another 429. A
+            // board that is still cooling down is not dropped from the run: its first batch waits
+            // the countdown out in the ordinary cooldown wait (Retry now / Skip), so a scan never
+            // finds nothing just because the previous one ended on a 429.
+            await RestoreLinkedInPageGapAsync(db, cancellationToken);
             var nowForCooldown = time.GetUtcNow();
             foreach (var (savedBoard, savedUntil) in await ReadBoardCooldownsAsync(db, cancellationToken))
             {
                 if (savedUntil <= nowForCooldown) continue;
                 if (!_rateLimitedUntil.TryGetValue(savedBoard, out var known) || savedUntil > known)
                     _rateLimitedUntil[savedBoard] = savedUntil;
-            }
-            foreach (var site in activeSites.ToList())
-            {
-                if (_rateLimitedUntil.TryGetValue(site, out var until) && until > nowForCooldown)
-                {
-                    activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
-                    var wait = until - nowForCooldown;
-                    var waitText = wait.TotalSeconds >= 60
-                        ? $"{Math.Ceiling(wait.TotalMinutes):0} min"
-                        : $"{Math.Ceiling(wait.TotalSeconds):0} s";
-                    AddIssue(issues, new ScanIssue(
-                        "warning",
-                        site,
-                        "",
-                        $"Skipped because the board asked us to slow down earlier (back in {waitText})."));
-                }
             }
 
             // Boards differ: Indeed has no rate limit and returns a large batch quickly, while
@@ -389,17 +387,11 @@ public sealed class ScanService(
             // steps instead of one long wait, and a board failure only cuts off the tail of one
             // batch. The target a term is paged up to stays Results per term.
             var boardBatch = Math.Clamp(
-                crawlerOptions?.Value.LinkedInResultsPerRequest ?? CrawlerOptions.DefaultBatchSize,
+                crawlerOptions?.Value.JobsPerBatch ?? CrawlerOptions.DefaultBatchSize,
                 CrawlerOptions.MinBatchSize,
                 CrawlerOptions.MaxResultsPerRequest);
-            // Batches of one term wait for each other in turn unless the board can take several at
-            // once. Indeed has no rate limit, while LinkedIn and XING answer HTTP 429 per IP
-            // address, so those boards only run batches side by side when the proxies give each
-            // batch its own exit address.
-            var batchParallelism = Math.Clamp(
-                crawlerOptions?.Value.BatchParallelism ?? CrawlerOptions.DefaultBatchParallelism,
-                1,
-                CrawlerOptions.MaxBatchParallelism);
+            // Batches of one term always run one after another: every board rate-limits per exit
+            // address, so parallel calls only burn the quota faster and answer HTTP 429 sooner.
             if (configuredProxies.Count > 0)
             {
                 var skipped = configuredProxies.Count - healthyProxies.Count;
@@ -435,7 +427,6 @@ public sealed class ScanService(
             var termsDone = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var rateLimitStreak = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             const int LowYieldPagesBeforeStop = 2;
-            const int MaxRateLimitStreak = 3;
             string OffsetKey(string term, string site) => $"{term}\u001f{site}";
             while (!stopSearching && termsDone.Count < terms.Count)
             {
@@ -528,20 +519,12 @@ public sealed class ScanService(
                         var pageSize = Math.Min(
                             strategy.SmallBatches ? boardBatch : CrawlerOptions.MaxResultsPerRequest,
                             target - offset);
-                        // A term up to Results per term is split into batches: asking for several of
-                        // them at once is what keeps a 1000-result term from waiting on each batch in
-                        // turn. A rate-limited board spreads its batches over the proxies (never more
-                        // batches at once than proxy addresses) and stays sequential without them.
-                        var parallelLimit = strategy.WaitsOutRateLimits
-                            ? Math.Min(batchParallelism, Math.Max(1, healthyProxies.Count))
-                            : batchParallelism;
-                        var parallel = Math.Clamp(
-                            Math.Min(parallelLimit, (Math.Max(0, target - offset) + pageSize - 1) / Math.Max(1, pageSize)),
-                            1,
-                            CrawlerOptions.MaxBatchParallelism);
+                        // A term up to Results per term is split into batches, asked one at a time:
+                        // no board gets two search calls at once, whatever the board or proxy count.
+                        const int parallel = 1;
                         int SubSize(int index) =>
                             Math.Min(pageSize, Math.Max(0, target - (offset + index * pageSize)));
-                        var asked = Enumerable.Range(0, parallel).Sum(SubSize);
+                        var asked = SubSize(0);
                         var stage = offset == 0
                             ? $"Searching {term} on {site} ({index + 1} of {terms.Count})"
                             : $"Searching {term} on {site} ({index + 1} of {terms.Count}) — {found} found";
@@ -566,6 +549,9 @@ public sealed class ScanService(
                                 Sites = [site],
                                 ResultsWanted = pageSize,
                                 Offset = offset,
+                                // What the term still wants: a board whose one request answers more
+                                // than one batch (LinkedIn's 60-card search page) may keep it all.
+                                MaxResults = Math.Max(pageSize, target - offset),
                                 HoursOld = options.HoursOld,
                                 RemoteOnly = options.RemoteOnly,
                                 EasyApplyOnly = options.EasyApplyOnly,
@@ -579,7 +565,7 @@ public sealed class ScanService(
 
                             try
                             {
-                                var pages = await SearchBatchAsync(provider, searchRequest, parallel, offset, pageSize, SubSize, cancellationToken);
+                                var pages = await SearchBatchAsync(provider, searchRequest, cancellationToken);
                                 run.RequestsCount += pages.Count;
                                 termSearched.Add(term);
                                 attempts.AddRange(pages);
@@ -595,12 +581,13 @@ public sealed class ScanService(
                                     .Select((batch, batchIndex) => (batch, batchIndex))
                                     .Any(item => BoardJobCount(item.batch, site) < SubSize(item.batchIndex));
                                 if (!string.IsNullOrEmpty(boardMessage) && strategy.WaitsOutRateLimits &&
-                                    IsThrottleMessage(boardMessage) && retriesUsed < maxRateLimitRetries)
+                                    IsThrottleMessage(boardMessage) && !pacer.IsBlocked() && retriesUsed < maxRateLimitRetries)
                                 {
-                                    // LinkedIn's 429 clears within about a minute: wait and ask again
-                                    // instead of losing the board for the rest of the scan. A plain
-                                    // failure (region block, dead proxy) is reported right away, and
-                                    // a board without a rate limit (Indeed) never sleeps at all.
+                                    // A short throttle is waited out and the batch asked again. When the
+                                    // paced scraper already recorded refusals (the exit address is blocked),
+                                    // retrying here would stack another wait on top of the pacer's pause:
+                                    // the batch goes to the board's cooldown instead and is asked again from
+                                    // the same offset once the cooldown is over.
                                     retriesUsed++;
                                     if (await PauseForRateLimitAsync(db, run, term, site, retriesUsed, maxRateLimitRetries, retryDelay, issues, KeptJobs(attempts, site), cancellationToken))
                                     {
@@ -619,7 +606,7 @@ public sealed class ScanService(
                                 var failures = ParseBoardErrors(error.Message, [site]);
                                 boardMessage = failures.Count > 0 ? failures[0].Message : error.Message;
                                 if (strategy.WaitsOutRateLimits && IsRateLimitMessage(boardMessage) &&
-                                    retriesUsed < maxRateLimitRetries)
+                                    !pacer.IsBlocked() && retriesUsed < maxRateLimitRetries)
                                 {
                                     retriesUsed++;
                                     if (await PauseForRateLimitAsync(db, run, term, site, retriesUsed, maxRateLimitRetries, retryDelay, issues, KeptJobs(attempts, site), cancellationToken))
@@ -776,6 +763,9 @@ public sealed class ScanService(
                                 if (existing.Contains(listing)) db.Listings.Add(listing);
                             }
                         }
+                        // Enough listings: end the search here and trim the feed once the duplicates
+                        // are merged, so a merged copy does not eat a slot the user asked for.
+                        if (resultsLimit > 0 && newListings.Count >= resultsLimit) stopSearching = true;
                         unsavedBatch.Clear();
                         var retryAfterCooldown = false;
                         if (boardSkipped || !string.IsNullOrEmpty(boardMessage))
@@ -790,36 +780,63 @@ public sealed class ScanService(
                             var rateLimited = RecordBoardFailure(issues, site, term, reason, skippedBoards, activeSites, boardFailures, MaxBoardFailures);
                             if (rateLimited)
                             {
-                                // A board that keeps answering 429 without delivering anything new is
-                                // left alone for the rest of the run instead of pausing again and again.
-                                // With no retries configured the cooldown is only written down for the
-                                // next scan: this run leaves the board alone instead of waiting it out.
+                                // A refused batch is never dropped: it keeps its offset and is queued
+                                // for the next pass. The board rests for its cooldown (and the pacer
+                                // has already widened the gap), then the same offset is asked again
+                                // until the batch comes back or the scan's search budget ends — that
+                                // is what lets a large term (up to 2000 results) finish on a board
+                                // that throttles instead of ending with the first 429.
                                 var streak = newOnPage == 0 ? rateLimitStreak.GetValueOrDefault(site) + 1 : 0;
                                 rateLimitStreak[site] = streak;
-                                if (streak >= MaxRateLimitStreak || maxRateLimitRetries <= 0)
+                                if (maxRateLimitRetries <= 0)
                                 {
+                                    // No retries configured: the cooldown is only written down for the
+                                    // next scan, this run leaves the board alone instead of waiting.
                                     activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
                                     skippedBoards.Add(site);
                                     AddIssue(issues, new ScanIssue(
                                         "error",
                                         site,
                                         term,
-                                        $"{site} kept answering HTTP 429; leaving it alone for the rest of this scan."));
+                                        $"{site} answered HTTP 429 and retries are switched off; leaving it alone for the rest of this scan."));
+                                }
+                                else if (streak >= MaxEmptyBoardPasses)
+                                {
+                                    // Several cooldown waits in a row brought nothing back: the exit
+                                    // address is blocked beyond a normal window (measured: minutes to
+                                    // hours), so the board is left alone for this run instead of
+                                    // keeping the scan waiting on a queue that cannot clear. The
+                                    // cooldown is saved for the next scan and the report says what
+                                    // helps right now.
+                                    activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
+                                    skippedBoards.Add(site);
+                                    var nextWait = BackOffBoardCooldown(site, streak);
+                                    ClearBoardWaitIssues(issues, site);
+                                    AddIssue(issues, new ScanIssue(
+                                        "error",
+                                        site,
+                                        term,
+                                        $"{site} still answers HTTP 429 after {streak} cooldown waits, so its {term} batch stays queued for the next scan (back in {Math.Ceiling(nextWait / 60.0):0} min; pass {streak} at a {pacer.GapFor(null).TotalSeconds:0.#} s gap). A proxy in Settings → Proxy uses another exit address."));
                                 }
                                 else
                                 {
-                                    // The board rests for the cooldown and the same batch is asked again
-                                    // afterwards, so the jobs it has not delivered yet are not lost.
                                     retryAfterCooldown = true;
-                                    var wait = Math.Max(0, (int)Math.Ceiling((_rateLimitedUntil.TryGetValue(site, out var until) ? until - time.GetUtcNow() : TimeSpan.Zero).TotalSeconds));
+                                    // A block that outlasts one cooldown is a real penalty on the
+                                    // exit address (measured: minutes to hours), so every further
+                                    // pass waits twice as long instead of poking it every minute.
+                                    var wait = BackOffBoardCooldown(site, streak);
+                                    var proxyHint = wait > 120 ? " A proxy in Settings → Proxy keeps large searches fast." : "";
                                     if (wait > 0)
                                         AddIssue(issues, new ScanIssue(
                                             "warning",
                                             site,
                                             term,
-                                            $"Pausing {site} for {Math.Ceiling(wait / 60.0):0} minute(s), then continuing with {term}.",
+                                            $"{site} answered HTTP 429 (rate limited); {term} stays queued and is asked again in {Math.Ceiling(wait / 60.0):0} minute(s).{proxyHint}",
                                             RetryAt: time.GetUtcNow().AddSeconds(wait),
                                             RetrySeconds: wait));
+                                    logger.LogInformation(
+                                        "Scan {RunId} queued {Term} on {Board} after HTTP 429 (pass {Streak}); next try in {Wait} s at a {Gap:0.#} s gap",
+                                        runId, term, site, streak, wait, pacer.GapFor(null).TotalSeconds);
                                 }
                             }
                         }
@@ -870,6 +887,7 @@ public sealed class ScanService(
                         termFound[term] += newOnPage;
                         run.FoundCount = found;
                         run.NewCount = newListings.Count;
+                        run.DroppedCount = scoreRun.NotMatching + scoreRun.BelowSaveScore + droppedOverLimit;
                         run.IssuesJson = WorkspaceJson.Write(issues);
                         await db.SaveChangesAsync(cancellationToken);
                     }
@@ -946,6 +964,31 @@ public sealed class ScanService(
                     $"{mergedDuplicates.Count} duplicate listing{(mergedDuplicates.Count == 1 ? " was" : "s were")} merged into the best match for the same role."));
             }
 
+            // The desk keeps at most the number from the settings: keywords are alternatives, so two
+            // of them can carry the feed past it. Trimming after the merge means a merged duplicate
+            // does not take a slot away, so the desk ends up with exactly what was asked for.
+            if (resultsLimit > 0 && newListings.Count > resultsLimit)
+            {
+                foreach (var over in newListings.Skip(resultsLimit).ToList())
+                {
+                    var wasStrong = scoreRun.StrongNewListings.RemoveAll(candidate => ReferenceEquals(candidate, over.Listing)) > 0;
+                    if (wasStrong && scoreRun.TermByListing.TryGetValue(over.Listing, out var overTerm))
+                    {
+                        var overKey = SearchTermStats.Key(overTerm);
+                        if (overKey.Length > 0 && scoreRun.StrongByTerm.ContainsKey(overKey))
+                            scoreRun.StrongByTerm[overKey] = Math.Max(0, scoreRun.StrongByTerm[overKey] - 1);
+                    }
+                    DropListing(db, over.Listing, existing, newListings, byKey, scoreRun.NewSet);
+                    droppedOverLimit++;
+                }
+            }
+            if (droppedOverLimit > 0)
+                AddIssue(issues, new ScanIssue(
+                    "info",
+                    null,
+                    null,
+                    $"{droppedOverLimit} listing{(droppedOverLimit == 1 ? " was" : "s were")} not kept: the scan reached the limit of {resultsLimit} results."));
+
             var finished = time.GetUtcNow();
             var hadErrors = issues.Any(issue => issue.Severity == "error");
             run.Status = hadErrors ? (found > 0 ? "partial" : "failed") : "completed";
@@ -955,6 +998,8 @@ public sealed class ScanService(
             run.FoundCount = found;
             run.NewCount = newListings.Count;
             run.StrongMatchCount = scoreRun.StrongNewListings.Count;
+            run.DroppedCount = scoreRun.NotMatching + scoreRun.BelowSaveScore + droppedOverLimit;
+            run.MergedCount = mergedDuplicates.Count;
             run.IssuesJson = WorkspaceJson.Write(issues);
             run.Stage = "done";
             run.FinishedAt = finished;
@@ -1024,6 +1069,7 @@ public sealed class ScanService(
         finally
         {
             await PersistBoardCooldownsAsync();
+            await PersistLinkedInPageGapAsync();
         }
     }
 
@@ -1377,30 +1423,15 @@ public sealed class ScanService(
         run.IssuesJson = WorkspaceJson.Write(issues);
 
     /// <summary>
-    /// Fetches the batches of one term side by side: <paramref name="parallel"/> calls that start at
-    /// offset, offset + page size and so on. A board that takes several batches at once shares the
-    /// wait instead of each batch starting only after the one before it returned.
+    /// Fetches one batch of a term. Every board is asked one call at a time: a board rate-limits
+    /// per exit address, so a second call in flight only burns the quota faster and gets the
+    /// address refused sooner.
     /// </summary>
     private static async Task<List<CrawlerSearchResponse>> SearchBatchAsync(
         ICrawlerSearchProvider provider,
         CrawlerSearchRequest request,
-        int parallel,
-        int offset,
-        int pageSize,
-        Func<int, int> subSize,
-        CancellationToken cancellationToken)
-    {
-        if (parallel <= 1) return [await provider.SearchAsync(request, cancellationToken)];
-        var responses = await Task.WhenAll(Enumerable.Range(0, parallel).Select(index =>
-            provider.SearchAsync(
-                request with
-                {
-                    Offset = offset + index * pageSize,
-                    ResultsWanted = subSize(index),
-                },
-                cancellationToken)));
-        return [.. responses];
-    }
+        CancellationToken cancellationToken) =>
+        [await provider.SearchAsync(request, cancellationToken)];
 
     /// <summary>Distinct jobs one board call delivered for the site (a page can repeat a posting).</summary>
     private static int BoardJobCount(CrawlerSearchResponse page, string site) =>
@@ -1481,6 +1512,8 @@ public sealed class ScanService(
             // the report keeps the code the board actually answered.
             var code = StatusCodeIn(text);
             if (code == 403) return "HTTP 403: the board refused the request (bot wall).";
+            // LinkedIn's 999 is its block code for a flagged exit address or a replayed bot-check cookie.
+            if (code == 999) return "HTTP 999: LinkedIn blocked this exit address (bot check — use a proxy).";
             return "HTTP 429: the board blocked the request (rate limit).";
         }
         if (text.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
@@ -1517,6 +1550,13 @@ public sealed class ScanService(
         Dictionary<string, int> boardFailures,
         int maxFailures)
     {
+        // A batch that is asked again after a cooldown reports the same refusal every pass: keep
+        // one row per board and term instead of stacking the identical errors of each pass.
+        issues.RemoveAll(issue =>
+            issue.Severity == "error" &&
+            string.Equals(issue.Board, board, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(issue.Term, term, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(issue.Message, message, StringComparison.Ordinal));
         AddIssue(issues, new ScanIssue("error", board, term, message));
         // Only a board that actually rate limits is put on a cooldown. Indeed has no rate limit,
         // so a 429-shaped answer there (a region block, a dead proxy) is a plain board failure:
@@ -1568,7 +1608,7 @@ public sealed class ScanService(
             "warning",
             board,
             term,
-            $"{board} is cooling down; continuing with {term} in {Math.Ceiling(wait.TotalMinutes):0} min.",
+            $"{board} is cooling down after HTTP 429; continuing with {term} in {Math.Ceiling(wait.TotalMinutes):0} min.",
             RetryAt: until,
             RetrySeconds: seconds));
         run.IssuesJson = WorkspaceJson.Write(issues);
@@ -1623,7 +1663,34 @@ public sealed class ScanService(
             _rateLimitedUntil[board] = time.GetUtcNow().AddMinutes(minutes);
     }
 
+    /// <summary>
+    /// Grows the board cooldown with every refused pass that delivered nothing: the configured
+    /// cooldown (a minute for LinkedIn, the same number jobspy documents) doubles per pass up to
+    /// 15 minutes, so a short block is waited out quickly while a real penalty on the exit address
+    /// is not poked every minute. The cap keeps the wait bounded: the next probe after a long
+    /// block is at most 15 minutes away. Returns the wait in seconds.
+    /// </summary>
+    private int BackOffBoardCooldown(string board, int streak)
+    {
+        var minutes = crawlerOptions?.Value.RateLimitCooldownMinutes ?? 0;
+        if (minutes <= 0) return 0;
+        var scaled = minutes * Math.Pow(2, Math.Clamp(streak - 1, 0, 6));
+        var wait = TimeSpan.FromMinutes(Math.Min(MaxCooldownMinutes, scaled));
+        var until = time.GetUtcNow() + wait;
+        if (!_rateLimitedUntil.TryGetValue(board, out var known) || until > known) _rateLimitedUntil[board] = until;
+        return (int)Math.Ceiling(wait.TotalSeconds);
+    }
+
     private const string BoardCooldownKey = "BoardCooldowns";
+
+    /// <summary>Longest a refused board rests before the queued batch asks it again.</summary>
+    private const int MaxCooldownMinutes = 15;
+
+    /// <summary>
+    /// Cooldown waits a board gets in a row without delivering a batch: after this many the exit
+    /// address is treated as blocked for the run and the queued batch waits for the next scan.
+    /// </summary>
+    private const int MaxEmptyBoardPasses = 3;
 
     /// <summary>Cooldowns an earlier scan (or the app run before this one) wrote down.</summary>
     private static async Task<Dictionary<string, DateTimeOffset>> ReadBoardCooldownsAsync(
@@ -1668,10 +1735,49 @@ public sealed class ScanService(
         }
     }
 
+    private const string LinkedInPageGapKey = "LinkedInPageGapMilliseconds";
+
+    /// <summary>
+    /// The gap the LinkedIn page pacer settled on in an earlier run: a scan started right after a
+    /// block begins at that slower pace instead of walking into the wall at the configured one.
+    /// </summary>
+    private async Task RestoreLinkedInPageGapAsync(AgentJobDb db, CancellationToken cancellationToken)
+    {
+        var row = await db.AppSettings.AsNoTracking()
+            .FirstOrDefaultAsync(setting => setting.Key == LinkedInPageGapKey, cancellationToken);
+        if (!int.TryParse(row?.Value, out var milliseconds) || milliseconds <= 0) return;
+        pacer.Restore(TimeSpan.FromMilliseconds(milliseconds));
+    }
+
+    /// <summary>Keeps the learned LinkedIn page gap across app restarts.</summary>
+    private async Task PersistLinkedInPageGapAsync()
+    {
+        try
+        {
+            var gap = (int)pacer.Gap.TotalMilliseconds;
+            await using var db = await dbFactory.CreateDbContextAsync();
+            var row = await db.AppSettings.FirstOrDefaultAsync(setting => setting.Key == LinkedInPageGapKey);
+            var value = gap.ToString();
+            if (row is null)
+            {
+                if (gap <= 0) return;
+                db.AppSettings.Add(new AppSetting { Key = LinkedInPageGapKey, Value = value });
+            }
+            else
+            {
+                row.Value = value;
+            }
+            await db.SaveChangesAsync();
+        }
+        catch (Exception error)
+        {
+            logger.LogDebug(error, "Could not save the LinkedIn page gap");
+        }
+    }
+
     /// <summary>True while a board that answered HTTP 429 is being left alone.</summary>
     private bool IsRateLimited(string board) =>
         _rateLimitedUntil.TryGetValue(board, out var until) && until > time.GetUtcNow();
-
     /// <summary>
     /// Pauses before asking a rate-limited board again. LinkedIn answers HTTP 429 for a burst of
     /// page reads and recovers within about a minute without a proxy, so the pause grows with
@@ -1690,7 +1796,9 @@ public sealed class ScanService(
         int keptJobs,
         CancellationToken cancellationToken)
     {
-        var wait = TimeSpan.FromTicks(baseDelay.Ticks * attempt);
+        // The pause grows with every retry (30 s, then 60 s, then 120 s), matching what the
+        // jobspy project documents for LinkedIn's short rate limits.
+        var wait = TimeSpan.FromTicks(baseDelay.Ticks * (1L << Math.Clamp(attempt - 1, 0, 6)));
         // The retry time travels with the issue so the desk can count down to it; the jobs the
         // board already delivered come along so the pause says how much of the batch survived.
         var kept = keptJobs > 0
@@ -1781,7 +1889,7 @@ public sealed class ScanService(
             // LinkedIn previews carry no company logo and no description: read the public job pages of
             // this batch (and of earlier batches the page allowance left over) before scoring so the
             // text improves the score.
-            if (linkedInPages is not null && !enrichment.LinkedInPagesStopped &&
+            if (linkedInPages is not null &&
                 (batch.Any(IsLinkedIn) || enrichment.LinkedInPending.Count > 0))
             {
                 enrichment.LinkedInPending.RemoveAll(listing => !existing.Contains(listing));
@@ -1987,26 +2095,6 @@ public sealed class ScanService(
         CancellationToken cancellationToken)
     {
         if (linkedInPages is null || budget.Limit <= 0) return;
-        // The polish paces its own reads: waiting a whole cooldown between two chunks would cost
-        // more than the single blocked page that set it.
-        if (!patient && IsRateLimited("linkedin"))
-        {
-            // Reading listing pages right after a search 429 only extends the block, so the rest is
-            // waited out first: the pages carry the logo, the applicants and the description.
-            var until = _rateLimitedUntil.TryGetValue("linkedin", out var known) ? known : time.GetUtcNow();
-            var wait = until - time.GetUtcNow();
-            if (wait > TimeSpan.Zero)
-            {
-                AddIssue(issues, new ScanIssue(
-                    "info",
-                    "linkedin",
-                    null,
-                    $"LinkedIn is cooling down; listing pages and their logos are read in {Math.Ceiling(wait.TotalMinutes):0} min."));
-                await ReportStageAsync(db, run, "Waiting for linkedin cooldown before reading listing pages", cancellationToken);
-                await Task.Delay(wait, cancellationToken);
-                ClearBoardWaitIssues(issues, "linkedin");
-            }
-        }
         var now = time.GetUtcNow();
         bool NeedsPage(Listing listing) =>
             LinkedInJobPageClient.JobIdFrom(listing) is not null &&
@@ -2031,123 +2119,76 @@ public sealed class ScanService(
             return;
         }
 
-        var delay = TimeSpan.FromMilliseconds(Math.Max(0, crawlerOptions?.Value.LinkedInPageDelayMilliseconds ?? 0));
-        var retryDelay = TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.RateLimitRetryDelaySeconds ?? 0));
-        var cooldown = TimeSpan.FromMinutes(Math.Max(0, crawlerOptions?.Value.RateLimitCooldownMinutes ?? 3));
-        // A scan keeps the search moving, so a blocked page ends the page reads of that batch. The
-        // background polish has no user waiting on it and pauses instead: LinkedIn answers 429 for
-        // a whole IP window and clears by itself, so waiting it out is what fills the rest.
-        var maxRetries = patient ? 0 : Math.Max(0, crawlerOptions?.Value.RateLimitRetryCount ?? 0);
+        if (IsRateLimited("linkedin"))
+        {
+            // The search endpoint just blocked this board: its listing pages answer the same way
+            // until that cooldown is over, so the batch goes on without them instead of holding the
+            // scan up for minutes. The background polish reads them after the run.
+            walk.LinkedInPending.AddRange(candidates);
+            return;
+        }
+        if (pacer.IsBlocked())
+        {
+            // A refusal is still in force: the pacer would pause the batch for half a minute or
+            // more per page for nothing. The batch goes on with its search and the background
+            // polish reads the pages once the board answers again.
+            walk.LinkedInPending.AddRange(candidates);
+            return;
+        }
+
         var stepStarted = time.GetUtcNow();
+        // The batch reads its pages while the scan is still searching: they share the pacer with
+        // the search, so reading them here costs the same requests as reading them afterwards and
+        // the card arrives with its description instead of the desk sitting on "Finishing" for
+        // minutes. The step gives way as soon as the board refuses, or when the page budget or the
+        // step window closes, and the rest is left to the background polish.
+        var stepCap = stepStarted + TimeSpan.FromSeconds(LinkedInPageStepSeconds);
         var updated = 0;
         var read = 0;
+        var blocked = 0;
         var stopped = "";
-        // Several listing pages are read side by side: LinkedIn serves the guest posting fragment
-        // through the automation browser once its plain endpoint blocks this app, which is what the
-        // background polish reads four at a time. The slot gate below keeps the number of reads per
-        // minute the same as the single-read order, so the batch is faster without pushing the
-        // board harder, and one block still ends the page reads of the batch instead of the run.
-        var readers = Math.Clamp(crawlerOptions?.Value.BatchParallelism ?? 1, 1, MaxLinkedInPageReaders);
-        var skipped = new ConcurrentBag<Listing>();
-        var blocked = new ConcurrentBag<LinkedInPageResult>();
+        var skipped = new List<Listing>();
         var requests = 0;
-        var outOfTime = 0;
-        var blockedNow = 0;
-        var slotLock = new Lock();
-        var nextSlot = walk.LinkedInPageLastCall.UtcTicks;
-        var lastRead = walk.LinkedInPageLastCall;
-        var pacedTicks = TimeSpan.FromMilliseconds(CrawlerOptions.Paced((int)(delay.TotalMilliseconds / readers))).Ticks;
-        var results = Channel.CreateUnbounded<(Listing Listing, LinkedInPageResult Result)>(
-            new UnboundedChannelOptions { SingleReader = true });
-        var readerTask = Task.Run(async () =>
+        for (var index = 0; index < candidates.Count; index++)
         {
-            try
+            var listing = candidates[index];
+            if (stopped.Length > 0 || budget.OutOfTime || budget.Used >= budget.Limit || time.GetUtcNow() > stepCap)
             {
-                await Parallel.ForEachAsync(
-                    candidates,
-                    new ParallelOptions { MaxDegreeOfParallelism = readers, CancellationToken = cancellationToken },
-                    async (listing, token) =>
-                    {
-                        var jobId = LinkedInJobPageClient.JobIdFrom(listing);
-                        if (jobId is null) return;
-                        if (Volatile.Read(ref blockedNow) != 0)
-                        {
-                            skipped.Add(listing);
-                            return;
-                        }
-                        if (budget.OutOfTime)
-                        {
-                            Interlocked.Exchange(ref outOfTime, 1);
-                            skipped.Add(listing);
-                            return;
-                        }
-                        // The next free read slot: every read waits a random share longer than the
-                        // minimum, so the reads do not land on an exact cadence the board blocks as
-                        // a bot.
-                        TimeSpan wait;
-                        lock (slotLock)
-                        {
-                            var now = time.GetUtcNow().UtcTicks;
-                            var slot = Math.Max(now, nextSlot);
-                            nextSlot = slot + pacedTicks;
-                            wait = TimeSpan.FromTicks(slot - now);
-                        }
-                        if (wait > TimeSpan.Zero) await Task.Delay(wait, token);
-                        LinkedInPageResult result = new(LinkedInPageStatus.Failed, null);
-                        var attempts = 0;
-                        for (var attempt = 0; attempt <= maxRetries; attempt++)
-                        {
-                            if (!budget.TryUse()) break;
-                            if (attempt > 0)
-                            {
-                                // LinkedIn's 429 clears in about a minute: pause only when the
-                                // allowance still allows another read afterwards, otherwise the
-                                // rest is read with the next batch.
-                                var pause = TimeSpan.FromTicks(retryDelay.Ticks * attempt);
-                                if (pause > TimeSpan.Zero) await Task.Delay(pause, token);
-                            }
-                            lock (slotLock)
-                            {
-                                var at = time.GetUtcNow();
-                                if (at > lastRead) lastRead = at;
-                            }
-                            result = await linkedInPages.FetchAsync(jobId, token);
-                            Interlocked.Increment(ref requests);
-                            attempts++;
-                            if (result.Status != LinkedInPageStatus.RateLimited) break;
-                            if (attempt >= maxRetries) break;
-                            if (budget.OutOfTime || budget.Used >= budget.Limit) break;
-                        }
-                        if (attempts == 0)
-                        {
-                            skipped.Add(listing);
-                            return;
-                        }
-                        if (result.Status == LinkedInPageStatus.RateLimited)
-                        {
-                            blocked.Add(result);
-                            Interlocked.Exchange(ref blockedNow, 1);
-                        }
-                        await results.Writer.WriteAsync((listing, result), token);
-                    });
+                skipped.AddRange(candidates.Skip(index));
+                break;
             }
-            finally
+            var jobId = LinkedInJobPageClient.JobIdFrom(listing);
+            if (jobId is null)
             {
-                results.Writer.TryComplete();
+                skipped.Add(listing);
+                continue;
             }
-        }, cancellationToken);
-
-        // The change tracker is not thread-safe, so the page details are written here, one listing
-        // after the other, as the reads arrive: the desk fills while the batch is still reading.
-        await foreach (var (listing, result) in results.Reader.ReadAllAsync(cancellationToken))
-        {
-            read++;
-            var stage = $"Reading LinkedIn listing pages ({read} of {candidates.Count})";
-            if (readers > 1) stage += $" — {readers} at a time";
-            await ReportStageAsync(db, run, stage, cancellationToken);
+            // A read that would land after the step or the page budget closes is left to the polish:
+            // the pacer hands out one read at a time, so the wait is known before the turn is taken.
+            if (time.GetUtcNow() + pacer.Gap > stepCap ||
+                (budget.Window > TimeSpan.Zero && budget.Remaining <= pacer.Gap))
+            {
+                skipped.AddRange(candidates.Skip(index));
+                break;
+            }
+            if (!budget.TryUse())
+            {
+                skipped.AddRange(candidates.Skip(index));
+                break;
+            }
+            await ReportStageAsync(db, run, $"Reading LinkedIn listing pages ({read + 1} of {candidates.Count})", cancellationToken);
+            LinkedInPageResult result;
+            await using (var turn = await pacer.AcquireAsync(cancellationToken))
+            {
+                result = await linkedInPages.FetchAsync(jobId, cancellationToken);
+                requests++;
+                read++;
+                if (result.Status == LinkedInPageStatus.Ok && result.Data is not null) turn.Succeeded();
+                else if (result.Status == LinkedInPageStatus.RateLimited) turn.RateLimited(result.RetryAfter);
+                else turn.Failed();
+            }
             if (result.Status == LinkedInPageStatus.Ok && result.Data is not null)
             {
-                walk.LinkedInRateLimits = 0;
                 LinkedInPageMapping.Apply(listing, result.Data, includeDescription: true);
                 updated++;
                 if (!string.IsNullOrWhiteSpace(result.Data.CompanyLogo) && companyLogos is not null)
@@ -2159,56 +2200,46 @@ public sealed class ScanService(
                 }
                 continue;
             }
-            if (result.Status == LinkedInPageStatus.Failed)
-                logger.LogDebug(
-                    "LinkedIn page read failed for {JobId}: {Error}",
-                    LinkedInJobPageClient.JobIdFrom(listing),
-                    result.Error);
+            skipped.Add(listing);
+            if (result.Status == LinkedInPageStatus.RateLimited)
+            {
+                // The pacer doubled the gap and paused the reads, so the next one lands after the
+                // refusal window instead of walking into it.
+                blocked++;
+                if (blocked >= LinkedInPageBlocksPerBatch)
+                    stopped = $"LinkedIn answered HTTP 429 (rate limited) on listing page reads; {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read in the background at a slower pace.";
+                continue;
+            }
+            logger.LogDebug(
+                "LinkedIn page read failed for {JobId}: {Error}",
+                jobId,
+                result.Error);
         }
-        try
-        {
-            await readerTask;
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            logger.LogDebug(error, "A LinkedIn page read ended early");
-        }
-        if (run is not null) run.RequestsCount += Volatile.Read(ref requests);
-        if (lastRead > walk.LinkedInPageLastCall) walk.LinkedInPageLastCall = lastRead;
-        if (Volatile.Read(ref outOfTime) != 0 && !budget.Reported)
+        if (run is not null) run.RequestsCount += requests;
+        if (budget.OutOfTime && !budget.Reported)
         {
             budget.Reported = true;
             AddIssue(issues, new ScanIssue(
                 "info",
                 "linkedin",
                 null,
-                $"Stopped reading LinkedIn pages after {budget.Window.TotalSeconds:0} s; {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read with the next batch."));
-        }
-        if (!blocked.IsEmpty)
-        {
-            // Remember the block so the next scan's search does not walk into it either. The
-            // listing pages wait for the cooldown and then continue with the next batch; a board
-            // that keeps blocking leaves page reads alone for the rest of the run.
-            MarkRateLimited("linkedin");
-            if (++walk.LinkedInRateLimits >= MaxLinkedInPageBlocks) walk.LinkedInPagesStopped = true;
-            var blockError = blocked.First().Error;
-            stopped = walk.LinkedInPagesStopped
-                ? $"LinkedIn stopped answering listing pages ({blockError}); {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read on the next scan."
-                : $"LinkedIn stopped answering listing pages ({blockError}); {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read after the cooldown.";
+                $"Stopped reading LinkedIn pages after {budget.Window.TotalSeconds:0} s; {updated} listing{(updated == 1 ? "" : "s")} updated, the rest is read in the background."));
         }
         walk.LinkedInPending.AddRange(skipped);
-        if (stopped.Length > 0) AddIssue(issues, new ScanIssue("info", "linkedin", null, stopped));
+        if (stopped.Length > 0) AddIssue(issues, new ScanIssue("warning", "linkedin", null, stopped));
         logger.LogInformation(
             "Scan {RunId} read {Read} LinkedIn job pages ({Updated} updated) in {Elapsed:0.#} s",
             run?.Id, read, updated, (time.GetUtcNow() - stepStarted).TotalSeconds);
     }
 
     /// <summary>
-    /// Reads the LinkedIn job pages of the background polish. LinkedIn's plain endpoint blocks
-    /// this app after a few reads, so the pages come through the automation browser, which it
-    /// answers every time; several pages are read at once so a whole workspace is finished in
-    /// minutes instead of hours. The gap between reads, the page allowance and the block handling
-    /// are the same as the search's sequential read.
+    /// Reads the LinkedIn job pages the scan left over. The reads go through the same pacer as the
+    /// search, so the polish keeps the learned gap and never runs beside it: a listing the board
+    /// refused goes back to the end of the queue and is asked again after the pacer's pause, until
+    /// it comes back or the page budget of this chunk is used up. That is what lets a large run
+    /// (up to 2000 results) fill in its descriptions in the background over hours instead of
+    /// giving up at the first block; whatever this chunk does not reach stays unfinished and is
+    /// picked up by the next chunk (the polish runs chunk after chunk) or the next scan.
     /// </summary>
     private async Task EnrichLinkedInPatientAsync(
         AgentJobDb db,
@@ -2220,113 +2251,89 @@ public sealed class ScanService(
         CancellationToken cancellationToken)
     {
         if (linkedInPages is null) return;
-        var cooldown = TimeSpan.FromMinutes(Math.Max(0, crawlerOptions?.Value.RateLimitCooldownMinutes ?? 3));
         var stepStarted = time.GetUtcNow();
-        var pending = candidates.Where(listing => LinkedInJobPageClient.JobIdFrom(listing) is not null).ToList();
+        var pending = new Queue<Listing>(candidates.Where(listing => LinkedInJobPageClient.JobIdFrom(listing) is not null));
         var updated = 0;
         var sinceSave = 0;
         var readTotal = 0;
         var blockedTotal = 0;
-        for (var round = 0; round < PatientPageRounds && pending.Count > 0; round++)
+        var refusedInARow = 0;
+        while (pending.Count > 0)
         {
-            if (round > 0 && cooldown > TimeSpan.Zero)
+            if (budget.OutOfTime || budget.Used >= budget.Limit || refusedInARow >= PatientBlockLimit) break;
+            var listing = pending.Dequeue();
+            var jobId = LinkedInJobPageClient.JobIdFrom(listing)!;
+            if (!budget.TryUse()) break;
+            LinkedInPageResult result;
+            await using (var turn = await pacer.AcquireAsync(cancellationToken))
             {
-                // The listings LinkedIn blocked in the previous round are asked again after the
-                // cooldown: the address clears on its own and the polish has nobody waiting on it.
-                if (budget.OutOfTime || budget.Used >= budget.Limit) break;
-                logger.LogInformation(
-                    "LinkedIn blocked {Count} listing page read(s); asking them again in {Seconds:0} s",
-                    pending.Count, cooldown.TotalSeconds);
-                await Task.Delay(cooldown, cancellationToken);
-                ClearBoardWaitIssues(issues, "linkedin");
-            }
-            var blockedNow = new ConcurrentBag<Listing>();
-            var results = Channel.CreateUnbounded<(Listing Listing, LinkedInPageResult Result)>(
-                new UnboundedChannelOptions { SingleReader = true });
-            var readers = Task.Run(async () =>
-            {
-                try
-                {
-                    await Parallel.ForEachAsync(
-                        pending,
-                        new ParallelOptions
-                        {
-                            MaxDegreeOfParallelism = PatientPageParallelism,
-                            CancellationToken = cancellationToken,
-                        },
-                        async (listing, token) =>
-                        {
-                            var jobId = LinkedInJobPageClient.JobIdFrom(listing);
-                            if (jobId is null || budget.OutOfTime || !budget.TryUse()) return;
-                            var result = await linkedInPages.FetchAsync(jobId, token);
-                            await results.Writer.WriteAsync((listing, result), token);
-                        });
-                }
-                finally
-                {
-                    results.Writer.TryComplete();
-                }
-            }, cancellationToken);
-
-            // The change tracker is not thread-safe, so the page details are written here, one
-            // listing after the other, and saved as they arrive: the desk fills while the pages
-            // are still being read.
-            await foreach (var (listing, result) in results.Reader.ReadAllAsync(cancellationToken))
-            {
+                result = await linkedInPages.FetchAsync(jobId, cancellationToken);
                 readTotal++;
-                if (result.Status == LinkedInPageStatus.Ok && result.Data is not null)
+                if (result.Status == LinkedInPageStatus.Ok && result.Data is not null) turn.Succeeded();
+                else if (result.Status == LinkedInPageStatus.RateLimited) turn.RateLimited(result.RetryAfter);
+                else turn.Failed();
+            }
+            if (result.Status == LinkedInPageStatus.Ok && result.Data is not null)
+            {
+                LinkedInPageMapping.Apply(listing, result.Data, includeDescription: true);
+                updated++;
+                refusedInARow = 0;
+                if (!string.IsNullOrWhiteSpace(result.Data.CompanyLogo) && companyLogos is not null)
                 {
-                    LinkedInPageMapping.Apply(listing, result.Data, includeDescription: true);
-                    updated++;
-                    if (!string.IsNullOrWhiteSpace(result.Data.CompanyLogo) && companyLogos is not null)
-                    {
-                        // The same employer posted other jobs (here or on other boards): give them
-                        // the logo too and remember it for later scans.
-                        await companyLogos.RememberAsync(
-                            db, listing.Company, result.Data.CompanyLogo, "linkedin-job", candidates, cancellationToken);
-                    }
-                    if (++sinceSave < PatientSaveEvery) continue;
-                    sinceSave = 0;
-                    await db.SaveChangesAsync(cancellationToken);
-                    continue;
+                    // The same employer posted other jobs (here or on other boards): give them
+                    // the logo too and remember it for later scans.
+                    await companyLogos.RememberAsync(
+                        db, listing.Company, result.Data.CompanyLogo, "linkedin-job", candidates, cancellationToken);
                 }
-                if (result.Status == LinkedInPageStatus.RateLimited)
-                {
-                    blockedTotal++;
-                    blockedNow.Add(listing);
-                    MarkRateLimited("linkedin");
-                    continue;
-                }
+                if (++sinceSave < PatientSaveEvery) continue;
+                sinceSave = 0;
+                await db.SaveChangesAsync(cancellationToken);
+                continue;
+            }
+            if (result.Status == LinkedInPageStatus.RateLimited)
+            {
+                blockedTotal++;
+                refusedInARow++;
+                // The pacer already doubled the gap and paused for the refusal window: the listing
+                // goes back to the end of the queue and is asked again after that pause. It is
+                // never given up on here — only the page budget of this chunk, or a run of
+                // refusals that shows the address is blocked, ends the wait and the next scan
+                // takes it from the top again.
+                pending.Enqueue(listing);
                 logger.LogDebug(
-                    "LinkedIn page read for {JobId} gave nothing: {Error}",
-                    LinkedInJobPageClient.JobIdFrom(listing),
-                    result.Error);
+                    "LinkedIn refused page {JobId}; asking again at a {Gap:0.#} s gap ({Pending} left)",
+                    jobId, pacer.Gap.TotalSeconds, pending.Count);
+                continue;
             }
-            await db.SaveChangesAsync(cancellationToken);
-            try
-            {
-                await readers;
-            }
-            catch (Exception error) when (error is not OperationCanceledException)
-            {
-                logger.LogDebug(error, "A background LinkedIn page read ended early");
-            }
-            pending = [.. blockedNow];
+            walk.LinkedInPending.Add(listing);
+            logger.LogDebug(
+                "LinkedIn page read for {JobId} gave nothing: {Error}",
+                jobId,
+                result.Error);
         }
-        if (pending.Count > 0) walk.LinkedInPending.AddRange(pending);
-        var read = readTotal;
-        var blocked = blockedTotal;
-        if (blocked > 0)
+        await db.SaveChangesAsync(cancellationToken);
+        if (refusedInARow >= PatientBlockLimit)
         {
             AddIssue(issues, new ScanIssue(
-                "info",
+                "error",
                 "linkedin",
                 null,
-                $"LinkedIn blocked {blocked} of {read} listing page reads ({cooldown.TotalMinutes:0} min cooldown); {updated} listing{(updated == 1 ? "" : "s")} updated."));
+                $"LinkedIn answered HTTP 429 to {refusedInARow} listing page reads in a row — this exit address is blocked, so {pending.Count} unfinished listing{(pending.Count == 1 ? "" : "s")} wait for the next scan (a proxy in Settings → Proxy uses another address)."));
+            logger.LogInformation(
+                "LinkedIn refused {Blocked} listing page reads in a row; the {Pending} unfinished listing(s) of workspace are asked again by the next scan",
+                refusedInARow, pending.Count);
+        }
+        else if (blockedTotal > 0)
+        {
+            AddIssue(issues, new ScanIssue(
+                "error",
+                "linkedin",
+                null,
+                $"LinkedIn answered HTTP 429 (rate limited) on {blockedTotal} of {readTotal} listing page reads; {updated} listing{(updated == 1 ? "" : "s")} updated, {pending.Count} still pending at a {pacer.Gap.TotalSeconds:0.#} s pace."));
         }
         logger.LogInformation(
-            "Read {Read} LinkedIn job pages in the background ({Updated} updated, {Blocked} blocked) in {Elapsed:0.#} s",
-            read, updated, blocked, (time.GetUtcNow() - stepStarted).TotalSeconds);
+            "Read {Read} LinkedIn job pages in the background ({Updated} updated, {Blocked} blocked, {Pending} still pending, {Gap:0.#} s gap) in {Elapsed:0.#} s",
+            readTotal, updated, blockedTotal, pending.Count, pacer.Gap.TotalSeconds, (time.GetUtcNow() - stepStarted).TotalSeconds);
     }
 
     private async Task FinishFailedAsync(
@@ -2440,6 +2447,7 @@ public sealed class ScanService(
             if (workspace is null) return;
             var profile = WorkspaceJson.ReadProfile(workspace.ProfileJson);
             var options = WorkspaceJson.ReadSourceOptions(workspace.SourceOptionsJson);
+            await RestoreLinkedInPageGapAsync(db, cancel.Token);
             var listings = await db.Listings.Where(listing => listing.WorkspaceId == workspaceId).ToListAsync(cancel.Token);
             if (listings.Count == 0) return;
             var today = DateOnly.FromDateTime(time.GetLocalNow().Date);
@@ -2467,7 +2475,7 @@ public sealed class ScanService(
             logger.LogInformation(
                 "Finishing {Count} listing(s) an earlier scan left behind in workspace {WorkspaceId}",
                 unfinished.Count, workspaceId);
-            foreach (var chunk in unfinished.Chunk(Math.Max(1, CrawlerOptions.DefaultBatchSize / 2)))
+            foreach (var chunk in unfinished.Chunk(Math.Max(1, CrawlerOptions.PolishChunkSize)))
             {
                 if (IsActive(workspaceId) || cancel.IsCancellationRequested) return;
                 await EnrichBatchAsync(db, null, chunk, listings, options, issues, enrichment, cancel.Token, patient: true);
@@ -2475,6 +2483,10 @@ public sealed class ScanService(
                 // description, so the score is taken again from what the desk now shows.
                 foreach (var listing in chunk) ScoreListing(listing);
                 await db.SaveChangesAsync(cancel.Token);
+                // The board refused the pages without one coming back: the address is blocked
+                // beyond a normal window, so the rest of the feed waits for the next scan instead
+                // of the desk spinning on "Finishing" for hours.
+                if (pacer.BlocksFor(null) >= PatientBlockLimit) break;
             }
             // Apply links last: the logos and descriptions above are what tell the employer's
             // website apart from a portal, and the budget keeps one pass short.
@@ -2489,6 +2501,10 @@ public sealed class ScanService(
                     await db.SaveChangesAsync(cancel.Token);
                 }
             }
+            // The bell reads the report of the last run: the notes the finish pass collected are
+            // added to it, so the desk says what it ran into (HTTP 429, lookup budgets) instead of
+            // only the log carrying it.
+            if (issues.Count > 0) await AppendRunIssuesAsync(db, workspaceId, issues, cancel.Token);
         }
         catch (OperationCanceledException)
         {
@@ -2501,11 +2517,49 @@ public sealed class ScanService(
         finally
         {
             _polishing.TryRemove(new KeyValuePair<Guid, CancellationTokenSource>(workspaceId, cancel));
+            await PersistLinkedInPageGapAsync();
         }
     }
 
     private static bool IsScored(Listing listing) =>
         !string.IsNullOrWhiteSpace(listing.ScoreJson) && listing.ScoreJson != "[]";
+
+    /// <summary>
+    /// Adds the notes of the background finish pass to the report of the workspace's last scan, so
+    /// the notification bell shows what the finish pass ran into (HTTP 429 on listing page reads,
+    /// lookup budgets) instead of only the log carrying it. The same note from an earlier pass is
+    /// replaced, not repeated.
+    /// </summary>
+    private async Task AppendRunIssuesAsync(
+        AgentJobDb db,
+        Guid workspaceId,
+        IReadOnlyList<ScanIssue> polishIssues,
+        CancellationToken cancellationToken)
+    {
+        var run = await db.ScanRuns
+            .Where(candidate => candidate.WorkspaceId == workspaceId)
+            .OrderByDescending(candidate => candidate.StartedAt)
+            .FirstOrDefaultAsync(cancellationToken);
+        if (run is null) return;
+        var existingIssues = WorkspaceJson.ReadList<ScanIssue>(run.IssuesJson);
+        var changed = false;
+        foreach (var issue in polishIssues)
+        {
+            existingIssues.RemoveAll(previous => previous.Message == issue.Message && previous.Severity == issue.Severity);
+            existingIssues.Add(issue);
+            changed = true;
+        }
+        if (!changed) return;
+        run.IssuesJson = WorkspaceJson.Write(existingIssues);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (Exception error)
+        {
+            logger.LogDebug(error, "Could not save the finish pass notes of workspace {WorkspaceId}", workspaceId);
+        }
+    }
 
     private static bool NeedsPolish(Listing listing) =>
         !IsScored(listing) ||
@@ -2545,36 +2599,39 @@ public sealed class ScanService(
     }
 
     /// <summary>
-    /// LinkedIn job page reads that may be answered with HTTP 429 before the rest of the run is
-    /// left alone: each block waits out the cooldown first, so a board that is really done being
-    /// asked must not hold the scan in a pause loop.
+    /// Seconds one batch of a live scan may spend on finding the employer posting page. The lookup
+    /// reads employer sites and careers pages, and most board listings have no such page, so the
+    /// live batch only gets a short try: the background polish has the full allowance and fills in
+    /// the Apply links after the scan instead of holding the feed back.
     /// </summary>
-    private const int MaxLinkedInPageBlocks = 3;
-
-    /// <summary>
-    /// How many LinkedIn job pages the background polish reads at the same time, and how many
-    /// finished listings it writes before the change tracker is flushed. The reads go through the
-    /// automation browser, which LinkedIn answers while its plain endpoint is blocked.
-    /// </summary>
-    /// <summary>Seconds one batch of a live scan may spend on finding the employer posting page.</summary>
-    private const int ScanApplySeconds = 20;
+    private const int ScanApplySeconds = 5;
 
     /// <summary>Requests one batch of a live scan may spend on finding the employer posting page.</summary>
-    private const int ScanApplyRequests = 40;
+    private const int ScanApplyRequests = 10;
 
-    /// <summary>Listing pages one batch may read at the same time.</summary>
-    private const int MaxLinkedInPageReaders = 6;
-
-    private const int PatientPageParallelism = 4;
-    private const int PatientSaveEvery = 5;
-
-    /// <summary>How many times the polish asks again for the listings LinkedIn blocked.</summary>
-    private const int PatientPageRounds = 4;
+    /// <summary>Seconds one live batch may spend reading LinkedIn listing pages.</summary>
+    private const int LinkedInPageStepSeconds = 60;
 
     /// <summary>
-    /// Enrichment limits and pacing of one scan: the per-scan lookup allowances are shared by
-    /// every batch step, and the LinkedIn page pacing remembers the last page read across batches
-    /// so the gap between two reads never collapses at a batch boundary.
+    /// Refused LinkedIn page reads after which a live batch stops reading and leaves the rest to
+    /// the polish: every refusal costs the pacer's pause (30 s or more), so one is enough.
+    /// </summary>
+    private const int LinkedInPageBlocksPerBatch = 1;
+
+    /// <summary>
+    /// Refused listing page reads in a row, without one page coming back, after which the polish
+    /// chunk ends: the address is blocked beyond a normal window, so spinning for its whole hour
+    /// keeps the desk on "Finishing" for nothing. The listings stay unfinished and are asked
+    /// again by the next scan.
+    /// </summary>
+    private const int PatientBlockLimit = 3;
+
+    private const int PatientSaveEvery = 1;
+
+    /// <summary>
+    /// Enrichment limits of one scan: the per-scan lookup allowances are shared by every batch
+    /// step. The LinkedIn page pace lives in <see cref="LinkedInPagePacer"/> so it holds across
+    /// batches, scans and the background polish.
     /// </summary>
     private sealed class BatchEnrichment
     {
@@ -2582,9 +2639,6 @@ public sealed class ScanService(
         public required LookupBudget WebsiteLogos { get; init; }
         public required LookupBudget DescriptionPages { get; init; }
         public required LookupBudget ApplyPages { get; init; }
-        public DateTimeOffset LinkedInPageLastCall { get; set; } = DateTimeOffset.MinValue;
-        public int LinkedInRateLimits { get; set; }
-        public bool LinkedInPagesStopped { get; set; }
         public List<Listing> LinkedInPending { get; } = [];
     }
 

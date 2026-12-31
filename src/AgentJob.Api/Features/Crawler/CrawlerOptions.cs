@@ -16,14 +16,11 @@ public sealed class CrawlerOptions
     /// <summary>How many listings one detail read may ask for.</summary>
     public const int MaxDetailBatchSize = 5;
 
-    /// <summary>Jobs one LinkedIn board call asks for when nothing else is configured.</summary>
-    public const int DefaultBatchSize = 50;
+    /// <summary>Jobs one board call asks for when nothing else is configured.</summary>
+    public const int DefaultBatchSize = 10;
 
-    /// <summary>Largest number of batches one board may fetch for a term at the same time.</summary>
-    public const int MaxBatchParallelism = 10;
-
-    /// <summary>Batches one board fetches for a term at the same time when nothing else is configured.</summary>
-    public const int DefaultBatchParallelism = 4;
+    /// <summary>Listings one background polish chunk heals at a time.</summary>
+    public const int PolishChunkSize = 25;
 
     /// <summary>
     /// Proxy URLs from the general settings' Proxy tab (<c>SettingsService</c> fills them through
@@ -41,22 +38,12 @@ public sealed class CrawlerOptions
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     /// <summary>
-    /// Jobs one LinkedIn board call asks for. Each batch is saved to the desk as soon as it comes
-    /// back, so the feed fills while the scan runs instead of waiting for the whole term (the scan
-    /// keeps paging a term up to its Results per term target), and a 429 only cuts off the tail of
-    /// one batch. 50 jobs is about 5 page reads (~1 minute) at the LinkedIn guest pace.
+    /// Jobs one board call asks for, on every board. Each batch is saved to the desk as soon as it
+    /// comes back, so the feed fills while the scan runs instead of waiting for the whole term (the
+    /// scan keeps paging a term up to its Results per term target), and a 429 only cuts off the tail
+    /// of one batch. 10 jobs is one LinkedIn search page read.
     /// </summary>
-    public int LinkedInResultsPerRequest { get; set; } = 50;
-
-    /// <summary>
-    /// How many batches of one term a board fetches at the same time. A term up to Results per term
-    /// is split into batches, and waiting for each batch in turn makes a 1000-result term 100 board
-    /// calls one after another; run side by side they share the wait. Indeed has no rate limit, so
-    /// its batches always run in parallel. LinkedIn and XING answer HTTP 429 per IP address, so their
-    /// batches only run side by side when proxies are configured (never more batches at once than
-    /// proxy addresses) — without proxies those boards stay sequential.
-    /// </summary>
-    public int BatchParallelism { get; set; } = DefaultBatchParallelism;
+    public int JobsPerBatch { get; set; } = DefaultBatchSize;
 
     /// <summary>
     /// Minimum milliseconds between two LinkedIn guest search pages (10 jobs each). The endpoint
@@ -68,10 +55,13 @@ public sealed class CrawlerOptions
     public int LinkedInSearchPageDelayMilliseconds { get; set; } = 7000;
 
     /// <summary>
-    /// Minimum milliseconds between LinkedIn job page reads (logos and descriptions). The page reads
-    /// keep a slow pace instead of one request a second, which is what the board blocks as a bot.
+    /// Minimum milliseconds between LinkedIn job page reads (logos and descriptions). Measured: the
+    /// guest posting fragment is limited per address and shares that limit with the guest search —
+    /// about three reads in a row pass, the fourth answers HTTP 429, and a 429 stays refused for
+    /// roughly 30 s (a hard burst can keep the address refusing for far longer). 8 s is the slowest
+    /// gap that still keeps a scan moving; the pacer learns up from here on every 429.
     /// </summary>
-    public int LinkedInPageDelayMilliseconds { get; set; } = 3000;
+    public int LinkedInPageDelayMilliseconds { get; set; } = 8000;
 
     /// <summary>
     /// Seconds one batch may spend reading LinkedIn job pages. The public guest posting fragment
@@ -117,16 +107,18 @@ public sealed class CrawlerOptions
 
     /// <summary>
     /// Minutes to skip a board after a rate limit (HTTP 429 or blocked) survives the retries.
-    /// LinkedIn's 429 clears within about a minute, so a shorter cooldown lets the next scan try again.
+    /// LinkedIn's 429 clears within about a minute (the same number the jobspy project documents),
+    /// so the board rests for one minute and the queued batch is then asked again.
     /// </summary>
-    public int RateLimitCooldownMinutes { get; set; } = 3;
+    public int RateLimitCooldownMinutes { get; set; } = 1;
 
     /// <summary>How many times a board that reported HTTP 429 is retried after a pause before it is skipped.</summary>
-    public int RateLimitRetryCount { get; set; } = 2;
+    public int RateLimitRetryCount { get; set; } = 3;
 
     /// <summary>
-    /// Seconds to pause before the first retry after a rate limit; the pause grows by this much on
-    /// each retry, so the default waits 30 s and then 60 s before the board is given up.
+    /// Seconds to pause before the first retry after a rate limit; the pause grows by this many
+    /// seconds on each retry, so the default appsettings value waits 30 s and then 60 s before the
+    /// board is given up. Backend-only tuning: the settings dialog does not edit it.
     /// </summary>
     public int RateLimitRetryDelaySeconds { get; set; } = 30;
 

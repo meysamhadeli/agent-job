@@ -30,16 +30,30 @@ in your own browser with a Chrome/Edge extension. It never submits applications 
 
 **3 job boards** are crawled **inside the API** — no login, no browser, no external scraper process.
 
+> [!NOTE]
+> **No login is needed on any job board.** All three boards are read from their public pages: no
+> account, no cookies, no password. The app never signs in anywhere.
+
+> [!WARNING]
+> **The boards rate-limit.** LinkedIn and XING answer **HTTP 429** after a small burst of requests
+> from one IP address, so calls go **one at a time** with a pause between pages. A refused call is
+> waited out and retried. For larger searches use proxies (**Settings → Proxy**).
+
 | # | Board | Search source | Apply detection | Notes |
 | - | --- | --- | --- | --- |
 | 1 | **LinkedIn** | Public guest jobs search (search page + `seeMoreJobPostings` paging) | Job page apply-button class (`Easy apply` / employer site) | Job pages read for logo, full description, posting age, applicant count |
-| 2 | **Indeed** | Indeed job search (country selectable per workspace) | No employer apply URL left ⇒ `Easy apply` | No rate limit; batches can run in parallel |
+| 2 | **Indeed** | Indeed job search (country selectable per workspace) | No employer apply URL left ⇒ `Easy apply` | No known rate limit; batches still run one at a time |
 | 3 | **XING** | Public `/jobs/search` page (20 cards per page) | `directApply` + `application` entry in the page state | Job pages read for schema.org `JobPosting` description, date, employer logo; employer `applyUrl` becomes the **Apply** target |
 
 Default boards for a new workspace are **LinkedIn + Indeed**; **XING** is ticked per workspace in
 **Where to search**. All three support **Easy apply only**, **posted within**, **results per term**
 (default 1000, max 2000), rate-limit pause/retry and optional proxy rotation. No other board has a
 scraper in the API, so the boards above are the complete coverage list.
+
+> [!IMPORTANT]
+> **Requests per minute are limited on purpose.** Batches run **one after another** on every board
+> and 429 pauses grow on each retry, so a scan keeps working instead of being blocked after its
+> first burst.
 
 ---
 
@@ -52,9 +66,10 @@ scraper in the API, so the boards above are the complete coverage list.
   seniority, exclude keywords, **"Describe what you don't want"** (✦ AI draft), boards,
   posted-within, results per term, **Resume text** and CV upload.
 - **One-click preset** on the welcome screen: **Start C# / .NET — Germany** workspace.
-- **Rate-limit aware scanning**: paced pages, 429 pause/retry, board cooldowns, per-run lookup
-  budgets, parallel batch search and page reads. Optional proxy rotation in **Settings → Proxy**
-  (no proxy address is hardcoded).
+- **Rate-limit aware scanning**: every board call runs one at a time and is paced (a minimum gap
+  between pages, one read in flight per exit address), a 429 pauses, retries and grows a board
+  cooldown, and per-run lookup budgets cap logo and description page reads. Optional proxy rotation
+  in **Settings → Proxy** (no proxy address is hardcoded).
 - **A scan replaces the feed**: batches land live while the run works, and a background polish
   fills in logos, full descriptions and scores afterwards (also heals an interrupted scan).
 - Scan progress, **Retry now** / **Skip** pause controls and the run history live in the
@@ -134,7 +149,13 @@ docker compose -f deployments/docker-compose.yml up --build
 ```
 
 - UI: **http://localhost:5173** · API: **http://localhost:5229**
-- Data lives in the `autojob-data` volume (`/app/App_Data`), `Storage__DatabasePath=App_Data/autojob.db`.
+- Data is the **same folder** as the local run: the container bind-mounts
+  `%APPDATA%\AgentJob\App_Data` (`Storage__DatabasePath=App_Data/autojob.db`), so the workspaces,
+  listings and settings you saved with `dotnet run` or the desktop app are right there. Point
+  `AGENTJOB_DATA_DIR` at another folder to use a different database. Only one API at a time may
+  write the SQLite file, so stop the local API before `docker compose up`.
+- A proxy started on the host (Settings → Proxy, e.g. `http://127.0.0.1:3129`) is reached through
+  `host.docker.internal`; the compose file maps that name for Linux hosts.
 - The container ships **no browser**; Playwright-only steps are skipped, the board scrapers work without one.
 
 ### 🖥️ Desktop mode (Windows / Electron)
@@ -198,7 +219,7 @@ legacy data from `src/AgentJob.Api/App_Data` is copied in on first start.
 | Key | Purpose |
 | --- | --- |
 | `Storage:DatabasePath` | Override the SQLite path |
-| `Crawler:*` | User agent, LinkedIn jobs per batch, page delays/budget, rate-limit retries and cooldown, search budget, batch parallelism |
+| `Crawler:*` | User agent, jobs per batch, page delays/budget, rate-limit retries, cooldown and first 429 pause (backend only), search budget |
 | `Cors:Origins` | Allowed frontend origins (`app://agentjob` is always allowed) |
 
 App settings stored in the database (**Settings** dialog): **Candidate facts**,

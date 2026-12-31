@@ -45,18 +45,22 @@ public sealed record BoardStrategy(string Site, bool SmallBatches, bool WaitsOut
     }
 
     /// <summary>Builds this board's scraper, or null when the board isn't supported.</summary>
-    public IBoardScraper? CreateScraper(ICrawlerHttp http, ILogger log, TimeProvider time, CrawlerOptions options)
+    public IBoardScraper? CreateScraper(ICrawlerHttp http, ILogger log, TimeProvider time, CrawlerOptions options,
+        Features.Listings.LinkedInPagePacer? linkedInPacer = null, LinkedInSearchPageCache? linkedInSearchPages = null,
+        XingSearchCache? xingSearches = null)
     {
         return Site switch
         {
             "linkedin" => new LinkedInBoardScraper(
                 http,
                 log,
-                pageDelayMilliseconds: options.LinkedInSearchPageDelayMilliseconds),
+                pageDelayMilliseconds: options.LinkedInSearchPageDelayMilliseconds,
+                pacer: linkedInPacer,
+                searchPageCache: linkedInSearchPages),
             "indeed" => new IndeedBoardScraper(http, log),
             // Xing cards carry only a teaser; the description and details come from the job
             // page's JSON-LD record, read with the strategy's page gap.
-            "xing" => new XingBoardScraper(http, log, time, PageDelayMilliseconds),
+            "xing" => new XingBoardScraper(http, log, time, PageDelayMilliseconds, xingSearches),
             _ => null,
         };
     }

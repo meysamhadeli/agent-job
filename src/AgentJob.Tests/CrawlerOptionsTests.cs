@@ -20,10 +20,10 @@ public class CrawlerOptionsTests
     {
         var options = new CrawlerOptions();
 
-        Assert.Equal(50, options.LinkedInResultsPerRequest);
+        Assert.Equal(10, options.JobsPerBatch);
         Assert.Equal(7000, options.LinkedInSearchPageDelayMilliseconds);
-        Assert.Equal(2, options.RateLimitRetryCount);
-        Assert.Equal(3, options.RateLimitCooldownMinutes);
+        Assert.Equal(3, options.RateLimitRetryCount);
+        Assert.Equal(1, options.RateLimitCooldownMinutes);
         Assert.Contains("Chrome/", options.UserAgent);
     }
 }

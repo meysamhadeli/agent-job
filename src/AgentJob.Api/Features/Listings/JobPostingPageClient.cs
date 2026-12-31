@@ -3,6 +3,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Features.Common;
+using AgentJob.Api.Features.Crawler;
+using Microsoft.Extensions.Options;
 
 namespace AgentJob.Api.Features.Listings;
 
@@ -16,11 +18,14 @@ public sealed record JobPostingInfo(string? Title, string? Description);
 /// HTML gives the posting's headings, paragraphs and bullets back — the structure plain board
 /// descriptions lose on Indeed and Glassdoor records.
 /// </summary>
-public partial class JobPostingPageClient(ILogger<JobPostingPageClient> logger)
+public partial class JobPostingPageClient(
+    ILogger<JobPostingPageClient> logger,
+    IOptions<CrawlerOptions>? crawler = null)
 {
-    private static readonly HttpClient Http = CreateClient();
+    /// <summary>One client per proxy address of Settings → Proxy, rotated per read.</summary>
+    private readonly ProxyHttpClients _clients = new(CreateClient, crawler);
 
-    private static HttpClient CreateClient()
+    private static HttpClient CreateClient(string? proxy)
     {
         var handler = new SocketsHttpHandler
         {
@@ -29,7 +34,7 @@ public partial class JobPostingPageClient(ILogger<JobPostingPageClient> logger)
             AllowAutoRedirect = true,
             MaxAutomaticRedirections = 5,
             ConnectTimeout = TimeSpan.FromSeconds(4),
-            Proxy = SystemProxySwitch.Instance,
+            Proxy = proxy is null ? SystemProxySwitch.Instance : CrawlerProxy.For(proxy),
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
         client.DefaultRequestHeaders.TryAddWithoutValidation(
@@ -50,7 +55,7 @@ public partial class JobPostingPageClient(ILogger<JobPostingPageClient> logger)
         if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return null;
         try
         {
-            using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _clients.Next().GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (!response.IsSuccessStatusCode) return null;
             var media = response.Content.Headers.ContentType?.MediaType ?? "";
             if (media.Length > 0 && !media.Contains("html", StringComparison.OrdinalIgnoreCase)) return null;

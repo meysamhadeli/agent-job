@@ -191,7 +191,7 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
             </div>
           </div>
 
-          {(listing.excluded || listing.eligibility) && (
+          {(listing.excluded || listing.eligibility === 'mismatch' || listing.eligibility === 'unverified') && (
             <div className="reader-flags">
               {listing.excluded && <span className="flag excluded">Excluded by “{listing.excludedBy ?? 'keyword'}”</span>}
               {listing.eligibility === 'mismatch' && (
@@ -204,7 +204,6 @@ export default function ListingReader({ listing, minScore, onPatch }: Props) {
                   Rules unverified
                 </span>
               )}
-              {listing.eligibility === 'verified' && <span className="flag eligibility-verified">Rules passed</span>}
             </div>
           )}
 

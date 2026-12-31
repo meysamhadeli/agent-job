@@ -40,6 +40,8 @@ public sealed record ScanRunDto(
     int FoundCount,
     int NewCount,
     int StrongMatchCount,
+    int DroppedCount,
+    int MergedCount,
     int RequestsCount,
     IReadOnlyList<string> Terms,
     IReadOnlyList<ScanIssueDto> Issues,
@@ -310,7 +312,7 @@ public static class DtoMapper
         var issues = WorkspaceJson.ReadList<ScanIssueDto>(run.IssuesJson);
         return new ScanRunDto(
             run.Id, run.WorkspaceId, run.Trigger, run.Status, run.Stage, run.StartedAt, run.FinishedAt,
-            run.FoundCount, run.NewCount, run.StrongMatchCount, run.RequestsCount, terms, issues, run.Error);
+            run.FoundCount, run.NewCount, run.StrongMatchCount, run.DroppedCount, run.MergedCount, run.RequestsCount, terms, issues, run.Error);
     }
 
     public static IReadOnlyList<ScoreLineDto> MapScoreLines(string scoreJson) =>

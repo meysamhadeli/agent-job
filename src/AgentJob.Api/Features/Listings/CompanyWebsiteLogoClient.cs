@@ -3,6 +3,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
+using AgentJob.Api.Features.Crawler;
+using Microsoft.Extensions.Options;
 
 namespace AgentJob.Api.Features.Listings;
 
@@ -17,7 +19,9 @@ public sealed record ApplyPageInfo(string? Logo, string? CompanyWebsite);
 ///    page header carries the employer's uploaded logo — the same picture the boards show.
 /// Board and social hosts are never used: their icon is the portal's logo.
 /// </summary>
-public partial class CompanyWebsiteLogoClient(ILogger<CompanyWebsiteLogoClient> logger)
+public partial class CompanyWebsiteLogoClient(
+    ILogger<CompanyWebsiteLogoClient> logger,
+    IOptions<CrawlerOptions>? crawler = null)
 {
     /// <summary>
     /// Board, social and applicant-tracking hosts: their icon is the portal's logo, not the
@@ -55,9 +59,10 @@ public partial class CompanyWebsiteLogoClient(ILogger<CompanyWebsiteLogoClient> 
     private static readonly string[] BannerWords =
         ["banner", "header", "cover", "hero", "ogimages", "wide", "share", "org-theme-social", "share-Image"];
 
-    private static readonly HttpClient Http = CreateClient();
+    /// <summary>One client per proxy address of Settings → Proxy, rotated per read.</summary>
+    private readonly ProxyHttpClients _clients = new(CreateClient, crawler);
 
-    private static HttpClient CreateClient()
+    private static HttpClient CreateClient(string? proxy)
     {
         var handler = new SocketsHttpHandler
         {
@@ -66,7 +71,7 @@ public partial class CompanyWebsiteLogoClient(ILogger<CompanyWebsiteLogoClient> 
             AllowAutoRedirect = true,
             MaxAutomaticRedirections = 5,
             ConnectTimeout = TimeSpan.FromSeconds(4),
-            Proxy = SystemProxySwitch.Instance,
+            Proxy = proxy is null ? SystemProxySwitch.Instance : CrawlerProxy.For(proxy),
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
         client.DefaultRequestHeaders.TryAddWithoutValidation(
@@ -199,7 +204,7 @@ public partial class CompanyWebsiteLogoClient(ILogger<CompanyWebsiteLogoClient> 
     {
         try
         {
-            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _clients.Next().GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (!response.IsSuccessStatusCode) return null;
             var finalUrl = response.RequestMessage?.RequestUri?.ToString() ?? url;
             var html = await ReadLimitedAsync(response, 400_000, cancellationToken);
@@ -334,7 +339,7 @@ public partial class CompanyWebsiteLogoClient(ILogger<CompanyWebsiteLogoClient> 
     {
         try
         {
-            using var response = await Http.GetAsync(siteUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _clients.Next().GetAsync(siteUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (!response.IsSuccessStatusCode) return null;
             var html = await ReadLimitedAsync(response, 300_000, cancellationToken);
             return ResolveIconFromHtml(html, siteUrl);
@@ -350,11 +355,11 @@ public partial class CompanyWebsiteLogoClient(ILogger<CompanyWebsiteLogoClient> 
         }
     }
 
-    private static async Task<bool> ExistsAsync(string url, CancellationToken cancellationToken)
+    private async Task<bool> ExistsAsync(string url, CancellationToken cancellationToken)
     {
         try
         {
-            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _clients.Next().GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (!response.IsSuccessStatusCode) return false;
             var type = response.Content.Headers.ContentType?.MediaType ?? "";
             return type.StartsWith("image/", StringComparison.OrdinalIgnoreCase);

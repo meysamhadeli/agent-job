@@ -294,8 +294,8 @@ public sealed class CompanyLogoService(
             {
                 logger.LogWarning("LinkedIn company page {Url} was rate limited ({Error}) after {Requests} request(s); stopping logo lookups",
                     entry.Url, result.Error, requests);
-                issues?.Add(new ScanIssue("info", "linkedin", null,
-                    $"LinkedIn stopped answering company pages ({result.Error}); remaining logos are filled in on the next scan."));
+                issues?.Add(new ScanIssue("error", "linkedin", null,
+                    $"LinkedIn answered HTTP 429 (rate limited) on company pages ({result.Error}); remaining logos are filled in on the next scan."));
                 break;
             }
         }

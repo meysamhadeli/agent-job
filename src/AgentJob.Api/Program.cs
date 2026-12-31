@@ -65,13 +65,18 @@ AtsSkills.Configure(databaseDirectory ?? builder.Environment.ContentRootPath);
 SearchSkills.Configure(databaseDirectory ?? builder.Environment.ContentRootPath);
 builder.Services.AddSingleton<ScoreEngine>();
 builder.Services.AddSingleton<ProxyPool>();
+// One LinkedIn pacer for the whole process: the guest search (scraper) and the listing page reads
+// (scan + background polish) share the same learned gap per exit address instead of each
+// pacing on its own and burning the other's share of the board quota.
+builder.Services.AddSingleton<LinkedInPagePacer>();
 // Scans scrape LinkedIn, Indeed and Xing directly inside the API.
 builder.Services.AddSingleton<ICrawlerSearchProvider>(services =>
     new BoardsCrawlerSearchProvider(
         services.GetRequiredService<IOptions<CrawlerOptions>>(),
         services.GetRequiredService<ProxyPool>(),
         services.GetRequiredService<ILogger<BoardsCrawlerSearchProvider>>(),
-        services.GetRequiredService<TimeProvider>()));
+        services.GetRequiredService<TimeProvider>(),
+        linkedInPacer: services.GetRequiredService<LinkedInPagePacer>()));
 builder.Services.AddSingleton<HeadlessBrowser>();
 builder.Services.AddSingleton<LinkedInPageBrowser>();
 builder.Services.AddSingleton<LinkedInJobPageClient>();

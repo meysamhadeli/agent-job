@@ -17,7 +17,8 @@ public sealed partial class XingBoardScraper(
     ICrawlerHttp http,
     ILogger logger,
     TimeProvider? timeProvider = null,
-    int pageDelayMilliseconds = 0) : IBoardScraper
+    int pageDelayMilliseconds = 0,
+    XingSearchCache? searchCache = null) : IBoardScraper
 {
     public string Site => "xing";
 
@@ -45,104 +46,140 @@ public sealed partial class XingBoardScraper(
         if (request.RemoteOnly) warnings.Add("is_remote isn't supported, ignoring it");
         if (!string.IsNullOrWhiteSpace(request.JobType)) warnings.Add("job_type isn't supported, ignoring it");
 
-        var jobs = new List<CrawlerJob>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
         var offset = Math.Max(0, request.Offset);
-        var page = offset / JobsPerPage + 1;
-        var skip = offset % JobsPerPage;
-        var firstRequest = true;
+        var wanted = request.ResultsWanted;
+        if (wanted <= 0) return new BoardScrapeResult([], warnings, error);
 
-        while (jobs.Count < request.ResultsWanted && page <= MaxPages)
+        // The state the following batches of the term continue from: the postings resolved so far
+        // and the position the next read starts at. Slicing it by posting index is what keeps the
+        // batches disjoint — an offset counted in postings cannot land back on cards the previous
+        // batch skipped or already read.
+        var state = searchCache is null ? new XingSearchState() : searchCache.Get(CacheKey(request));
+        await state.Gate.WaitAsync(cancellationToken);
+        try
         {
-            if (!firstRequest && !http.Rotates && pageDelayMilliseconds > 0)
-                await Task.Delay(CrawlerOptions.Paced(pageDelayMilliseconds), cancellationToken);
-            firstRequest = false;
-
-            var url = BuildSearchUrl(request, page);
-            var response = await http.SendAsync(
-                new CrawlerHttpRequest(HttpMethod.Get, url, Headers, ClearCookies: false),
-                cancellationToken);
-            if (response.Error is not null)
+            var firstRequest = true;
+            while (state.Jobs.Count < offset + wanted && !state.Exhausted && state.Page <= MaxPages)
             {
-                error = response.Error;
-                break;
-            }
-            if (response.StatusCode != 200)
-            {
-                error = JobBoardErrors.StatusError(response.StatusCode, response.Body);
-                break;
-            }
-
-            var cards = ParseCards(response.Body);
-            if (cards.Count == 0)
-            {
-                // Xing serves a page without job cards when it throttles or walls the request;
-                // reporting it as an error stops the scan from silently calling it an empty result.
-                if (page == 1) error = "unexpected page with no jobs (blocked?)";
-                break;
-            }
-
-            var fresh = 0;
-            foreach (var card in cards)
-            {
-                if (skip > 0)
+                if (state.Cards is null)
                 {
-                    skip--;
-                    continue;
-                }
-                if (card.Id.Length == 0 || !seen.Add(card.Id)) continue;
-                fresh++;
+                    if (!firstRequest && !http.Rotates && pageDelayMilliseconds > 0)
+                        await Task.Delay(CrawlerOptions.Paced(pageDelayMilliseconds), cancellationToken);
+                    firstRequest = false;
 
-                CrawlerJob? job;
-                try
-                {
-                    job = MapCard(card);
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    warnings.Add($"skipping job: {exception.Message}");
-                    continue;
-                }
-                if (job is null) continue;
+                    var url = BuildSearchUrl(request, state.Page);
+                    var response = await http.SendAsync(
+                        new CrawlerHttpRequest(HttpMethod.Get, url, Headers, ClearCookies: false),
+                        cancellationToken);
+                    if (response.Error is not null)
+                    {
+                        error = response.Error;
+                        break;
+                    }
+                    if (response.StatusCode != 200)
+                    {
+                        error = JobBoardErrors.StatusError(response.StatusCode, response.Body);
+                        break;
+                    }
 
-                // Xing applies some postings itself ("Einfach bewerben") and sends the others to the
-                // employer's website. A card that only links to the employer can never be an easy
-                // apply posting, so it is skipped before its page is read.
-                if (request.EasyApplyOnly && card.ExternalApply && !card.EasyApply) continue;
-
-                // A search card carries only a teaser, so the job page is always read to complete
-                // the record (description, posting date, employment type, employer logo).
-                if (!http.Rotates && pageDelayMilliseconds > 0)
-                    await Task.Delay(CrawlerOptions.Paced(pageDelayMilliseconds), cancellationToken);
-                var (detail, detailError) = await FetchDetailAsync(card.Path, cancellationToken);
-                if (detailError is not null) warnings.Add($"job {card.Id}: {detailError}");
-                else if (detail is null) warnings.Add($"job {card.Id}: no job record on the page");
-                if (detail is not null) job = ApplyDetail(job, detail);
-
-                // The job page's own data decides: schema.org directApply and the application entry
-                // of the page state. The card only knows when it carries an apply button.
-                var easyApply = detail?.DirectApply ?? (card.EasyApply ? true : card.ExternalApply ? false : null);
-                if (request.EasyApplyOnly && easyApply != true) continue;
-
-                if (request.HoursOld is > 0 && job.DatePosted is { } posted)
-                {
-                    var cutoff = DateOnly.FromDateTime(_time.GetUtcNow().UtcDateTime - TimeSpan.FromHours(request.HoursOld.Value));
-                    if (posted < cutoff) continue;
+                    var pageCards = ParseCards(response.Body);
+                    if (pageCards.Count == 0)
+                    {
+                        // Xing serves a page without job cards when it throttles or walls the request;
+                        // reporting it as an error stops the scan from silently calling it an empty result.
+                        if (state.Page == 1 && state.Jobs.Count == 0) error = "unexpected page with no jobs (blocked?)";
+                        state.Exhausted = true;
+                        break;
+                    }
+                    state.Cards = pageCards;
+                    state.CardIndex = 0;
+                    state.PageFresh = 0;
                 }
 
-                job = job with { EasyApply = easyApply };
-                jobs.Add(job);
-                if (jobs.Count >= request.ResultsWanted) break;
-            }
+                var cards = state.Cards;
+                while (state.CardIndex < cards.Count && state.Jobs.Count < offset + wanted)
+                {
+                    var card = cards[state.CardIndex++];
+                    if (card.Id.Length == 0 || !state.Seen.Add(card.Id)) continue;
+                    state.PageFresh++;
+                    var job = await ResolveAsync(card, request, warnings, cancellationToken);
+                    if (job is not null) state.Jobs.Add(job);
+                }
 
-            // A page that only repeated known cards means paging has stopped moving.
-            if (fresh == 0) break;
-            page++;
+                if (state.CardIndex >= cards.Count)
+                {
+                    // A page that only repeated known cards means paging has stopped moving.
+                    if (state.PageFresh == 0) state.Exhausted = true;
+                    state.Cards = null;
+                    state.CardIndex = 0;
+                    state.PageFresh = 0;
+                    state.Page++;
+                }
+            }
+        }
+        finally
+        {
+            state.Gate.Release();
         }
 
-        logger.LogDebug("Xing direct scrape collected {Count} job(s) in {Pages} page(s)", jobs.Count, page);
+        var jobs = state.Jobs.Skip(offset).Take(wanted).ToList();
+        logger.LogDebug("Xing direct scrape collected {Count} job(s) at offset {Offset} (page {Page})", jobs.Count, offset, state.Page);
         return new BoardScrapeResult(jobs, warnings, error);
     }
+
+    /// <summary>
+    /// Completes one card: the job page is read for its JSON-LD record, and the easy-apply filter
+    /// runs on what that page says. Returns null when the posting does not qualify.
+    /// </summary>
+    private async Task<CrawlerJob?> ResolveAsync(
+        XingCard card,
+        CrawlerSearchRequest request,
+        List<string> warnings,
+        CancellationToken cancellationToken)
+    {
+        CrawlerJob? job;
+        try
+        {
+            job = MapCard(card);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            warnings.Add($"skipping job: {exception.Message}");
+            return null;
+        }
+        if (job is null) return null;
+
+        // Xing applies some postings itself ("Einfach bewerben") and sends the others to the
+        // employer's website. A card that only links to the employer can never be an easy
+        // apply posting, so it is skipped before its page is read.
+        if (request.EasyApplyOnly && card.ExternalApply && !card.EasyApply) return null;
+
+        // A search card carries only a teaser, so the job page is always read to complete
+        // the record (description, posting date, employment type, employer logo).
+        if (!http.Rotates && pageDelayMilliseconds > 0)
+            await Task.Delay(CrawlerOptions.Paced(pageDelayMilliseconds), cancellationToken);
+        var (detail, detailError) = await FetchDetailAsync(card.Path, cancellationToken);
+        if (detailError is not null) warnings.Add($"job {card.Id}: {detailError}");
+        else if (detail is null) warnings.Add($"job {card.Id}: no job record on the page");
+        if (detail is not null) job = ApplyDetail(job, detail);
+
+        // The job page's own data decides: schema.org directApply and the application entry
+        // of the page state. The card only knows when it carries an apply button.
+        var easyApply = detail?.DirectApply ?? (card.EasyApply ? true : card.ExternalApply ? false : null);
+        if (request.EasyApplyOnly && easyApply != true) return null;
+
+        if (request.HoursOld is > 0 && job.DatePosted is { } posted)
+        {
+            var cutoff = DateOnly.FromDateTime(_time.GetUtcNow().UtcDateTime - TimeSpan.FromHours(request.HoursOld.Value));
+            if (posted < cutoff) return null;
+        }
+
+        return job with { EasyApply = easyApply };
+    }
+
+    /// <summary>The search a state belongs to: the query plus the filters applied while reading it.</summary>
+    private static string CacheKey(CrawlerSearchRequest request) =>
+        $"{BuildSearchUrl(request, 1)}|al={(request.EasyApplyOnly ? 1 : 0)}|hrs={request.HoursOld ?? 0}";
 
     /// <summary>Builds the Xing job search URL for one results page.</summary>
     public static string BuildSearchUrl(CrawlerSearchRequest request, int page)

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging.Abstractions;
+using AgentJob.Api.Features.Listings;
 
 namespace AgentJob.Api.Features.Crawler;
 
@@ -13,7 +14,8 @@ public sealed class BoardsCrawlerSearchProvider(
     ProxyPool? proxyPool = null,
     ILogger<BoardsCrawlerSearchProvider>? logger = null,
     TimeProvider? timeProvider = null,
-    Func<CrawlerOptions, IReadOnlyList<string>, ICrawlerHttp>? httpFactory = null) : ICrawlerSearchProvider
+    Func<CrawlerOptions, IReadOnlyList<string>, ICrawlerHttp>? httpFactory = null,
+    LinkedInPagePacer? linkedInPacer = null) : ICrawlerSearchProvider
 {
     private const int MaxProxyRetries = 3;
     private const int RecentSearchLimit = 20;
@@ -23,6 +25,12 @@ public sealed class BoardsCrawlerSearchProvider(
     private readonly Queue<string> _recentOrder = new();
     private readonly object _httpGate = new();
     private readonly Dictionary<string, ICrawlerHttp> _sessions = new(StringComparer.Ordinal);
+    // The cards one LinkedIn search page returned, shared by the batches of a term: the batches
+    // are small so the desk fills as the scan runs, while the page is still read only once.
+    private readonly LinkedInSearchPageCache _searchPageCache = new(timeProvider);
+    // The postings one XING search resolved so far, shared by the batches of a term so each batch
+    // continues exactly where the previous one stopped instead of reading the same cards again.
+    private readonly XingSearchCache _xingSearches = new(timeProvider);
 
     public Task<CrawlerInfo> PingAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult(new CrawlerInfo("direct", "1.0.0"));
@@ -39,6 +47,31 @@ public sealed class BoardsCrawlerSearchProvider(
         var proxyRetries = 0;
         while (true)
         {
+            // A configured list with nothing healthy left is not a reason to fall back to the
+            // direct connection: that is the address the board just throttled. The check is asked
+            // again after a short pause, since a local proxy (a VPN client's port) drops a probe
+            // now and then, and only then does the batch end with the proxy error.
+            if (configured.Count > 0 && proxies.Count == 0 && proxyPool is not null)
+            {
+                if (proxyRetries < MaxProxyRetries)
+                {
+                    proxyRetries++;
+                    await Task.Delay(TimeSpan.FromSeconds(2 * proxyRetries), cancellationToken);
+                    proxies = await proxyPool.EnsureHealthyAsync(configured, cancellationToken, force: true);
+                    if (proxies.Count > 0) continue;
+                }
+                var sites = request.Sites?.Where(site => !string.IsNullOrWhiteSpace(site)).ToList() ?? [];
+                var blocked = sites.ToDictionary(
+                    site => site,
+                    _ => $"ProxyError: none of the {configured.Count} configured proxies answered, so the board was not asked directly",
+                    StringComparer.OrdinalIgnoreCase);
+                return new CrawlerSearchResponse(
+                    Guid.NewGuid().ToString("N"),
+                    blocked.Keys.ToDictionary(site => site, _ => 0),
+                    [],
+                    blocked,
+                    []) { Complete = true };
+            }
             var response = await SearchOnceAsync(request, settings, proxies, cancellationToken);
             if (response.Errors.Count > 0 && proxyPool is not null && proxies.Count > 0 &&
                 proxyRetries < MaxProxyRetries && !response.Errors.Values.Any(IsRateLimit))
@@ -116,7 +149,7 @@ public sealed class BoardsCrawlerSearchProvider(
         var log = (ILogger?)logger ?? NullLogger.Instance;
         try
         {
-            var scraper = strategy.CreateScraper(http, log, timeProvider ?? TimeProvider.System, settings);
+            var scraper = strategy.CreateScraper(http, log, timeProvider ?? TimeProvider.System, settings, linkedInPacer, _searchPageCache, _xingSearches);
             if (scraper is null)
                 return (site, new BoardScrapeResult([], [], $"Site '{site}' isn't supported by the direct scraper"));
             return (site, await scraper.ScrapeAsync(request, cancellationToken));

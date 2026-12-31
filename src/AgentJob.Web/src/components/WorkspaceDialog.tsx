@@ -400,10 +400,11 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                 id="ws-terms"
                 value={form.terms}
                 onChange={(event) => update('terms', event.target.value)}
-                placeholder="C#, .NET, AI engineering"
+                placeholder="C#, .NET"
               />
               <span className="hint">
-                Comma separated, up to ten. Each keyword is searched exactly as typed — nothing is added on top.
+                Separate alternatives with a comma or a dash — <code>C#, .NET</code> searches C# and .NET
+                separately (OR) and keeps a posting when its title or text names one of them. Up to twenty.
               </span>
             </div>
             <div className="field">
@@ -522,7 +523,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   onChange={(event) => update('excludeKeywords', event.target.value)}
                   placeholder="PHP, Salesforce"
                 />
-                <span className="hint">Listings containing any of these are dropped.</span>
+                <span className="hint">Comma separated (OR). Listings containing any of these are dropped.</span>
               </div>
               <div className="field">
                 <label htmlFor="ws-exclude-description">Describe what you don't want</label>
@@ -583,7 +584,7 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="ws-results-per-term">Results per term</label>
+                <label htmlFor="ws-results-per-term">Results per scan</label>
                 <input
                   id="ws-results-per-term"
                   type="number"
@@ -593,8 +594,8 @@ export default function WorkspaceDialog({ mode, workspace, onClose, onSaved, onD
                   onChange={(event) => update('resultsPerTerm', event.target.value)}
                 />
                 <span className="hint">
-                  How many jobs the scan collects per keyword per board (1–2000). Boards may return fewer results
-                  than asked for a single search.
+                  How many jobs the scan keeps in the desk (1–2000). Each keyword is searched for up to that many
+                  and the scan stops once the desk has them.
                 </span>
               </div>
             </div>

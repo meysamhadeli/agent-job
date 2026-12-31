@@ -50,27 +50,11 @@ export default function CrawlerPanel({ settings, saving, onChange, onSave }: Pro
       <div className="field-grid">
         {numberField(
           'crawler-batch',
-          'LinkedIn jobs per batch',
-          'linkedInResultsPerRequest',
-          'How many jobs one batch asks for. Each batch is saved to the feed as soon as it arrives.',
+          'Jobs per batch',
+          'jobsPerBatch',
+          'How many jobs one batch asks for, on every board. Each batch is saved to the feed as soon as it arrives.',
           10,
           1000,
-        )}
-        {numberField(
-          'crawler-parallel',
-          'Parallel batches',
-          'batchParallelism',
-          'How many batches one term asks for at the same time. More batches at once means a term finishes faster.',
-          1,
-          10,
-        )}
-        {numberField(
-          'crawler-li-delay',
-          'LinkedIn delay between pages (ms)',
-          'linkedInSearchPageDelayMilliseconds',
-          'Minimum gap between two LinkedIn page reads; each read waits a random share longer. Below ~7000 ms the guest search starts answering 429.',
-          0,
-          60000,
         )}
         {numberField(
           'crawler-retry-count',
@@ -79,14 +63,6 @@ export default function CrawlerPanel({ settings, saving, onChange, onSave }: Pro
           'How often a rate-limited call is tried again before the board counts as failed.',
           0,
           10,
-        )}
-        {numberField(
-          'crawler-retry-delay',
-          'First pause after a 429 (seconds)',
-          'rateLimitRetryDelaySeconds',
-          'Doubles on each retry: 30 s, then 60 s.',
-          0,
-          600,
         )}
       </div>
 

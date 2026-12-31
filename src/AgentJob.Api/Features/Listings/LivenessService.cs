@@ -7,6 +7,7 @@ using AgentJob.Api.Features.Common;
 using AgentJob.Api.Features.Crawler;
 using AgentJob.Api.Features.Dtos;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace AgentJob.Api.Features.Listings;
 
@@ -24,9 +25,11 @@ public sealed record LivenessVerdict(string Status, string Reason);
 public sealed class LivenessService(
     IDbContextFactory<AgentJobDb> dbFactory,
     TimeProvider time,
-    ILogger<LivenessService> logger)
+    ILogger<LivenessService> logger,
+    IOptions<CrawlerOptions>? crawler = null)
 {
-    private static readonly HttpClient Http = CreateHttp();
+    /// <summary>One client per proxy address of Settings → Proxy, rotated per read.</summary>
+    private readonly ProxyHttpClients _clients = new(CreateHttp, crawler);
 
     private static readonly Regex ExpiredRegex = new(
         """
@@ -54,14 +57,14 @@ public sealed class LivenessService(
     private static readonly Regex TagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
 
-    private static HttpClient CreateHttp()
+    private static HttpClient CreateHttp(string? proxy)
     {
-        var handler = new HttpClientHandler
+        var handler = new SocketsHttpHandler
         {
             AllowAutoRedirect = true,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
             MaxAutomaticRedirections = 8,
-            Proxy = SystemProxySwitch.Instance,
+            Proxy = proxy is null ? SystemProxySwitch.Instance : CrawlerProxy.For(proxy),
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(
@@ -103,7 +106,7 @@ public sealed class LivenessService(
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            using var response = await _clients.Next().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             var body = "";
             if ((int)response.StatusCode is >= 200 and < 400)
             {

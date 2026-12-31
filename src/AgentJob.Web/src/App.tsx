@@ -89,8 +89,11 @@ function isWaitingIssue(issue: ScanIssue) {
   return issue.severity === 'warning' && Boolean(issue.retryAt);
 }
 
+const BOARD_LABELS: Record<string, string> = { linkedin: 'LinkedIn', indeed: 'Indeed', xing: 'XING' };
+
 function capitalizeBoard(value: string) {
-  return value ? value.charAt(0).toUpperCase() + value.slice(1) : '';
+  if (!value) return '';
+  return BOARD_LABELS[value.toLowerCase()] ?? value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 function clock(seconds: number) {
@@ -112,11 +115,18 @@ function useRetryCountdown(until: string | null) {
 
 type IssueTone = 'success' | 'error' | 'warning' | 'info';
 
+/** A row that reports a board refusing a call: HTTP 429, or the same block in the board's words. */
+const RATE_LIMIT_TEXT =
+  /\b429\b|rate[- ]?limit|asked us to slow down|cooling down|stopped answering|refused \d+ (?:listing page|company)/i;
+
 function issueTone(issue: ScanIssue): IssueTone {
   // A rate-limit pause is a 429, so it reads red like the failure it may become; the countdown and
   // the Retry now / Skip buttons say that the scan is still waiting, not dead.
   if (issue.severity === 'error') return 'error';
   if (issue.severity === 'warning' && issue.retryAt) return 'error';
+  // Any note that names a 429 is a board block, never a grey aside: runs kept from an earlier
+  // build stored those as plain info rows, and they must read red in the bell too.
+  if (RATE_LIMIT_TEXT.test(issue.message)) return 'error';
   if (issue.severity === 'success') return 'success';
   if (issue.severity === 'warning') return 'warning';
   return 'info';
@@ -159,14 +169,18 @@ function ScanIssueRow({
     : `${capitalizeBoard(board) || 'Scan'}${issue.term ? ` · ${issue.term}` : ''}`;
   // A retry pause says what survived of the batch; a cooldown row between two batches keeps its
   // own words ("Pausing linkedin for 2 minute(s), then continuing with .NET"), because the term
-  // in the box is no longer the one being searched.
+  // in the box is no longer the one being searched. A rate-limit note from an earlier build that
+  // does not name the status gets the HTTP 429 appended, so every such row states the problem.
+  const rateLimited = RATE_LIMIT_TEXT.test(issue.message);
   const text = waiting
     ? attempt
       ? `Rate limit for “${issue.term ?? 'the term'}”${
           kept > 0 ? ` · ${kept} job${kept === 1 ? '' : 's'} from the batch kept` : ''
         } · the other boards keep scanning`
       : issue.message
-    : issue.message;
+    : rateLimited && !/\b429\b/.test(issue.message)
+      ? `${issue.message} (HTTP 429)`
+      : issue.message;
 
   return (
     <li className={`scan-row is-${tone}`}>
@@ -922,6 +936,8 @@ export default function App() {
                             <strong>{scanStageLabel(activeRun)}</strong>
                             <span className="notif-run-meta">
                               {activeRun.foundCount} found · {activeRun.newCount} new
+                              {activeRun.droppedCount > 0 ? ` · ${activeRun.droppedCount} dropped` : ''}
+                              {activeRun.mergedCount > 0 ? ` · ${activeRun.mergedCount} merged` : ''}
                             </span>
                           </div>
                           {activeRun.issues.length > 0 && (
@@ -943,7 +959,9 @@ export default function App() {
                             <span className="notif-run-time">{timeAgo(run.finishedAt ?? run.startedAt)}</span>
                             <span className="notif-run-meta">
                               {run.error ??
-                                `${run.foundCount} found · ${run.newCount} new · ${run.strongMatchCount} strong`}
+                                `${run.foundCount} found · ${run.newCount} new · ${run.strongMatchCount} strong` +
+                                  (run.droppedCount > 0 ? ` · ${run.droppedCount} dropped` : '') +
+                                  (run.mergedCount > 0 ? ` · ${run.mergedCount} merged` : '')}
                             </span>
                           </div>
                           {run.issues.length > 0 && <ScanIssueRows issues={run.issues} />}

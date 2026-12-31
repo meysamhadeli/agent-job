@@ -1361,17 +1361,9 @@ grey for a note). */
   background: #f1f3f7;
   color: var(--ink-3);
 }
-.tag.eligibility-mismatch{
-  background: var(--brick-wash);
-  color: var(--brick);
-}
 .tag.eligibility-unverified{
   background: #fdf1dc;
   color: #8a5a10;
-}
-.tag.eligibility-verified{
-  background: var(--pine-wash);
-  color: var(--pine);
 }
 .star-btn{
   display: grid;
@@ -1618,10 +1610,6 @@ grey for a note). */
 .flag.eligibility-unverified{
   background: #fdf1dc;
   color: #8a5a10;
-}
-.flag.eligibility-verified{
-  background: var(--pine-wash);
-  color: var(--pine);
 }
 .rule-reason{
   margin: 0 0 10px;

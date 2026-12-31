@@ -14,6 +14,15 @@ public class SearchQueryPlannerTests
     }
 
     [Fact]
+    public void Dash_separated_keywords_are_alternatives()
+    {
+        // A dash means OR: every piece is its own board search, never one combined query.
+        var keywords = SearchQueryPlanner.SplitKeywords(["C#-.NET", "TypeScript-React"]);
+
+        Assert.Equal(["C#", ".NET", "TypeScript", "React"], keywords);
+    }
+
+    [Fact]
     public void German_keywords_expand_into_local_language_and_combined_queries()
     {
         var plan = SearchQueryPlanner.Build(

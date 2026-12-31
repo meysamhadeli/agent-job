@@ -61,6 +61,8 @@ export interface ScanRun {
   foundCount: number;
   newCount: number;
   strongMatchCount: number;
+  droppedCount: number;
+  mergedCount: number;
   requestsCount: number;
   terms: string[];
   issues: ScanIssue[];
@@ -262,15 +264,12 @@ export interface AppSettings {
 }
 
 export interface CrawlerSettings {
-  linkedInResultsPerRequest: number;
-  linkedInSearchPageDelayMilliseconds: number;
+  jobsPerBatch: number;
   linkedInPageDelayMilliseconds: number;
   linkedInPageBudgetSeconds: number;
   rateLimitRetryCount: number;
-  rateLimitRetryDelaySeconds: number;
   rateLimitCooldownMinutes: number;
   searchBudgetMinutes: number;
-  batchParallelism: number;
 }
 
 export interface CandidateProfile {

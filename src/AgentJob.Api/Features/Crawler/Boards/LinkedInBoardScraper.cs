@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
+using AgentJob.Api.Features.Listings;
 
 namespace AgentJob.Api.Features.Crawler;
 
@@ -17,7 +18,9 @@ public sealed partial class LinkedInBoardScraper(
     ICrawlerHttp http,
     ILogger logger,
     int pageDelayMilliseconds = 7000,
-    int throttleDelaySeconds = 8) : IBoardScraper
+    int throttleDelaySeconds = 8,
+    LinkedInPagePacer? pacer = null,
+    LinkedInSearchPageCache? searchPageCache = null) : IBoardScraper
 {
     public string Site => "linkedin";
 
@@ -32,6 +35,14 @@ public sealed partial class LinkedInBoardScraper(
 
     /// <summary>How often one guest search page is asked again after a 429 before the batch gives up.</summary>
     public const int MaxPageThrottleRetries = 4;
+
+    /// <summary>
+    /// How often one guest search page is asked again when the shared pacer paces the reads: the
+    /// pacer already waits out the refusal window (and doubles the gap on every 429), so a refused
+    /// page gets one more try after that pause. If the address is still refused, the scan queues
+    /// the batch for the board's cooldown instead of poking the blocked address again.
+    /// </summary>
+    public const int MaxPacedPageThrottles = 1;
 
     private const string EmptyPage = "<!DOCTYPE html>\n\n<!---->";
     private const int DefaultDistance = 50;
@@ -50,7 +61,6 @@ public sealed partial class LinkedInBoardScraper(
     {
         ["accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         ["accept-language"] = "en-US,en;q=0.9",
-        ["referer"] = "https://www.linkedin.com/jobs/search",
     };
 
     public async Task<BoardScrapeResult> ScrapeAsync(CrawlerSearchRequest request, CancellationToken cancellationToken = default)
@@ -67,80 +77,136 @@ public sealed partial class LinkedInBoardScraper(
 
         // One guest page: paced, with a throttle (HTTP 429, a 403 bot wall, a read that stalls
         // until the timeout, or the block page without job cards) waited out and the same page
-        // asked again instead of the batch ending. The endpoint allows a burst of about eight
-        // page reads and then answers 429 until the burst window drains: measured, a 429 clears
-        // within 8-16 s when the requests are spaced ~8 s apart. A 2 s page pause (and clearing the
-        // session cookies on every request) walks straight into that limit. Keeping
-        // the session cookies and asking a page at most once every ~7-10 s (the gap is stretched
-        // by a random share so it never looks like an exact cadence) gets ~10% of the pages
-        // throttled, each one retried after a short pause. Returns null when the page could not
-        // be read; `error` then says why.
+        // asked again instead of the batch ending. The guest endpoints share one quota per exit
+        // address (measured: ~3 reads in a row pass, the 4th answers 429, and the wait is ~30 s
+        // up to a minute), so with the shared pacer every request — the search pages here and the
+        // listing page reads of the background polish — takes its turn in the same learned gap.
+        // Without a pacer the scraper keeps its own fixed pause and throttle backoff.
+        var paced = pacer is not null && !http.Rotates;
+        var maxThrottles = paced ? MaxPacedPageThrottles : MaxPageThrottleRetries;
         async Task<List<Card>?> ReadPageAsync(string url)
         {
             var pageThrottles = 0;
             while (true)
             {
-                if (waitBeforePage && !http.Rotates && pageDelayMilliseconds > 0)
+                if (!paced && waitBeforePage && !http.Rotates && pageDelayMilliseconds > 0)
                     await Task.Delay(CrawlerOptions.Paced(pageDelayMilliseconds), cancellationToken);
                 waitBeforePage = true;
 
-                var response = await http.SendAsync(
-                    new CrawlerHttpRequest(HttpMethod.Get, url, Headers, ClearCookies: false),
-                    cancellationToken);
+                var turn = paced ? await pacer!.AcquireAsync(cancellationToken, http.Address) : null;
+                CrawlerHttpResult response;
+                try
+                {
+                    response = await http.SendAsync(
+                        new CrawlerHttpRequest(HttpMethod.Get, url, Headers, ClearCookies: false),
+                        cancellationToken);
+                }
+                catch
+                {
+                    if (turn is not null)
+                    {
+                        turn.Failed();
+                        await turn.DisposeAsync();
+                    }
+                    throw;
+                }
                 requests++;
 
-                if (IsThrottled(response) && pageThrottles < MaxPageThrottleRetries)
+                if (IsThrottled(response))
                 {
+                    // The pacer doubles the gap and pauses the next read for the refusal window;
+                    // the retry below then takes its turn after that pause.
+                    // Measured: a 429 answer hands out the session cookies (bcookie, lidc,
+                    // JSESSIONID) and the very next read that replays them answers 200 with the
+                    // job cards, while a fresh jar is refused again — so the jar stays. Only
+                    // HTTP 999 is different: its body is a bot-check page that sets trkCode /
+                    // trkInfo, and replaying those keeps the address on 999.
+                    if (response.StatusCode == 999) http.ResetCookies();
+                    if (turn is not null)
+                    {
+                        turn.RateLimited(response.RetryAfter);
+                        await turn.DisposeAsync();
+                    }
+                    if (pageThrottles >= maxThrottles)
+                    {
+                        error = response.Error ?? StatusError(response.StatusCode);
+                        return null;
+                    }
                     pageThrottles++;
-                    var pause = TimeSpan.FromSeconds(throttleDelaySeconds * pageThrottles);
                     logger.LogInformation(
-                        "LinkedIn guest search throttled ({Reason}); waiting {Seconds:0} s before retry {Attempt} of {Max}",
-                        response.Error ?? StatusError(response.StatusCode), pause.TotalSeconds, pageThrottles, MaxPageThrottleRetries);
-                    if (pause > TimeSpan.Zero) await Task.Delay(pause, cancellationToken);
-                    // The pause already gave the board time: the same page is asked again right away.
-                    waitBeforePage = false;
+                        "LinkedIn guest search throttled ({Reason}); waiting before retry {Attempt} of {Max}",
+                        response.Error ?? StatusError(response.StatusCode), pageThrottles, maxThrottles);
+                    if (!paced)
+                    {
+                        var pause = TimeSpan.FromSeconds(throttleDelaySeconds * pageThrottles);
+                        if (pause > TimeSpan.Zero) await Task.Delay(pause, cancellationToken);
+                        // The pause already gave the board time: the same page is asked again right away.
+                        waitBeforePage = false;
+                    }
                     continue;
                 }
 
                 if (response.Error is not null)
                 {
+                    if (turn is not null)
+                    {
+                        turn.Failed();
+                        await turn.DisposeAsync();
+                    }
                     error = response.Error;
                     return null;
                 }
                 if (response.StatusCode != 200)
                 {
+                    if (turn is not null)
+                    {
+                        turn.Failed();
+                        await turn.DisposeAsync();
+                    }
                     error = StatusError(response.StatusCode);
                     return null;
                 }
 
                 var cards = ParseCards(response.Body);
-                if (cards.Count == 0)
+                if (cards.Count == 0 && response.Body.Trim() != EmptyPage)
                 {
-                    if (response.Body.Trim() == EmptyPage) return cards;
                     // LinkedIn answers a run of requests with a page that has no job cards at all
-                    // (its block page). That is the same rate limit as a 429, so it waits and asks
-                    // the same page again instead of losing the batch.
-                    if (pageThrottles < MaxPageThrottleRetries)
+                    // (its block page). That is the same rate limit as a 429, so it takes the same
+                    // pause and the same page is asked again instead of losing the batch.
+                    if (turn is not null)
                     {
-                        pageThrottles++;
+                        turn.RateLimited(null);
+                        await turn.DisposeAsync();
+                    }
+                    if (pageThrottles >= maxThrottles)
+                    {
+                        error = "unexpected page with no jobs (blocked?)";
+                        return null;
+                    }
+                    pageThrottles++;
+                    logger.LogInformation(
+                        "LinkedIn guest search returned no job cards; waiting before retry {Attempt} of {Max}",
+                        pageThrottles, maxThrottles);
+                    if (!paced)
+                    {
                         var pause = TimeSpan.FromSeconds(throttleDelaySeconds * pageThrottles);
-                        logger.LogInformation(
-                            "LinkedIn guest search returned no job cards; waiting {Seconds:0} s before retry {Attempt} of {Max}",
-                            pause.TotalSeconds, pageThrottles, MaxPageThrottleRetries);
                         if (pause > TimeSpan.Zero) await Task.Delay(pause, cancellationToken);
                         waitBeforePage = false;
-                        continue;
                     }
-                    error = "unexpected page with no jobs (blocked?)";
-                    return null;
+                    continue;
                 }
 
+                if (turn is not null)
+                {
+                    turn.Succeeded();
+                    await turn.DisposeAsync();
+                }
                 return cards;
             }
         }
 
         // Parses the cards, skips ids already seen and returns how many were new.
-        async Task<int> AddCardsAsync(List<Card> cards)
+        async Task<int> AddCardsAsync(IReadOnlyList<Card> cards, int limit)
         {
             var newCards = new List<Card>();
             foreach (var card in cards)
@@ -164,24 +230,30 @@ public sealed partial class LinkedInBoardScraper(
                 }
                 if (job is null) continue;
                 jobs.Add(job);
-                if (jobs.Count >= request.ResultsWanted) break;
+                if (jobs.Count >= limit) break;
             }
             return newCards.Count;
         }
 
         var start = request.Offset;
+        var cacheKey = BuildQuery(request, 0);
 
         // The public jobs search page answers with the first results of a term in one request,
         // in the same order as the seeMoreJobPostings pages (measured: 60 cards, the same order as
-        // the first six seeMore pages), so reading it first cuts a 100-job batch from ten page
-        // requests to five. Guests only get the first page: start=25 is redirected back to
-        // start=0, so deeper results still come from seeMoreJobPostings.
+        // the first six seeMore pages). It is read once per term: the batch returns only the slice
+        // it asked for, and the remaining cards stay in the page cache for the next batches, so
+        // the desk fills batch by batch while the term still costs the same page reads.
+        // Guests only get the first page: start=25 is redirected back to start=0, so deeper
+        // results still come from seeMoreJobPostings.
         if (request.Offset == 0)
         {
-            var searchPage = await ReadPageAsync($"{BaseUrl}/jobs/search?{BuildQuery(request, 0)}");
+            var searchPage = await ReadPageAsync($"{BaseUrl}/jobs/search?{cacheKey}");
             if (searchPage is { Count: > 0 })
             {
-                await AddCardsAsync(searchPage);
+                // One request pays for up to 60 cards; the slice the request asked for (one 10-job
+                // batch) is returned now and the rest waits in the cache for the next batches.
+                searchPageCache?.Store(cacheKey, searchPage);
+                await AddCardsAsync(searchPage, request.ResultsWanted);
                 // The next page starts where the search page stopped. The card count is not stable
                 // (LinkedIn answers 59 cards when one posting is gone), so it is used as it is
                 // instead of pretending only a full 60-card page has more results behind it.
@@ -189,8 +261,12 @@ public sealed partial class LinkedInBoardScraper(
             }
             else if (searchPage is null)
             {
-                // The search page could not be read: fall back to seeMoreJobPostings paging from
-                // the start so the batch still collects jobs.
+                // The search page could not be read. When the pacer recorded a refusal the address
+                // is blocked: asking the seeMore endpoint right away only burns the quota, so the
+                // batch ends here and the scan retries it after the board's cooldown. A plain
+                // failure still falls back to seeMoreJobPostings paging from the start.
+                if (paced && pacer!.IsBlocked(http.Address))
+                    return new BoardScrapeResult(jobs, warnings, error);
                 error = null;
             }
         }
@@ -198,8 +274,16 @@ public sealed partial class LinkedInBoardScraper(
         var repeatPages = 0;
         while (jobs.Count < request.ResultsWanted && start < MaxResults)
         {
-            var url = $"{BaseUrl}/jobs-guest/jobs/api/seeMoreJobPostings/search?{BuildQuery(request, start)}";
-            var cards = await ReadPageAsync(url);
+            // A slice the cached search page already covers costs no request: the next batch of
+            // the term takes its 10 cards from there.
+            List<Card>? cards = request.Offset > 0
+                ? searchPageCache?.Take(cacheKey, start, JobsPerPage)
+                : null;
+            if (cards is null || cards.Count == 0)
+            {
+                var url = $"{BaseUrl}/jobs-guest/jobs/api/seeMoreJobPostings/search?{BuildQuery(request, start)}";
+                cards = await ReadPageAsync(url);
+            }
             if (cards is null) break;
             if (cards.Count == 0)
             {
@@ -208,7 +292,7 @@ public sealed partial class LinkedInBoardScraper(
                 break;
             }
 
-            var added = await AddCardsAsync(cards);
+            var added = await AddCardsAsync(cards, request.ResultsWanted);
             // The page read stops when the board returned fewer than its page size (10). A page that only
             // repeated known cards is asked once more, because a page that was read slightly off
             // the board's own offset overlaps the previous one.
@@ -246,15 +330,16 @@ public sealed partial class LinkedInBoardScraper(
         Uri.EscapeDataString(value).Replace("%20", "+", StringComparison.Ordinal);
 
     private static string StatusError(int code) =>
-        $"response status code {code}{(code is 403 or 429 ? " (blocked: use a proxy)" : "")}";
+        $"response status code {code}{(code is 403 or 429 or 999 ? " (blocked: use a proxy)" : "")}";
 
     /// <summary>
-    /// LinkedIn throttles a guest search in two ways: HTTP 429 (or a 403 bot wall) and a read that
-    /// stalls until the request times out. Both clear within about a minute, so the page is asked
-    /// again instead of the batch ending.
+    /// LinkedIn throttles a guest search in three ways: HTTP 429, a 403 bot wall or its HTTP 999
+    /// block (a replayed bot-check cookie or the address being flagged), and a read that stalls
+    /// until the request times out. All clear within about a minute, so the page is asked again
+    /// instead of the batch ending.
     /// </summary>
     private static bool IsThrottled(CrawlerHttpResult response) =>
-        response.StatusCode is 429 or 403 ||
+        response.StatusCode is 429 or 403 or 999 ||
         (response.Error is not null && response.Error.Contains("timed out", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Every base-search-card of one LinkedIn guest search page.</summary>

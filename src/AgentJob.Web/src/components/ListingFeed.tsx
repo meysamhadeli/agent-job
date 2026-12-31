@@ -183,18 +183,7 @@ export default function ListingFeed({
                         Expired
                       </span>
                     )}
-                    {item.eligibility === 'mismatch' && (
-                      <span className="tag eligibility-mismatch" title={item.eligibilityReason ?? 'Elimination rule not met'}>
-                        Rule mismatch
-                      </span>
-                    )}
-                    {item.eligibility === 'verified' && (
-                      <span className="tag eligibility-verified" title="All elimination rules passed">
-                        Rules passed
-                      </span>
-                    )}
                     {item.status !== 'new' && <span className={`tag status-${item.status}`}>{statusLabel(item.status)}</span>}
-                    {!item.hasDescription && <span className="tag muted" title="Full description not saved yet">No text</span>}
                   </span>
                 </span>
               </div>

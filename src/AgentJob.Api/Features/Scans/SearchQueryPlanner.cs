@@ -23,7 +23,9 @@ public sealed record SearchPlan(
 /// <summary>Turns the user's keywords (for example "C#, .NET, AI engineering" in Germany) into board search terms.</summary>
 public static partial class SearchQueryPlanner
 {
-    private static readonly char[] ListSeparators = [',', ';', '|', '/', '\n', '\r'];
+    // A comma or a dash between keywords means they are alternatives: every piece becomes its own
+    // board search, so "C#, .NET" searches C# and .NET separately instead of one combined query.
+    private static readonly char[] ListSeparators = [',', ';', '|', '/', '-', '\n', '\r'];
 
     private static readonly HashSet<string> RoleWords = new(StringComparer.Ordinal)
     {

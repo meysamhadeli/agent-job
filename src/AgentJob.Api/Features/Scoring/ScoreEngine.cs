@@ -565,7 +565,9 @@ public sealed class ScoreEngine
         {
             var cleaned = keyword?.Trim();
             if (string.IsNullOrEmpty(cleaned)) continue;
-            if (MatchesPhrase(title, cleaned) || MatchesPhrase(text, cleaned)) return true;
+            // OR: a keyword keeps a posting when any of its words shows up, so "C# .NET" keeps an
+            // ad that only says C# (or only .NET) — boards also treat a two-word query as a hint.
+            if (MatchesAnyToken(title, cleaned) || MatchesAnyToken(text, cleaned)) return true;
         }
         return false;
     }
@@ -591,6 +593,12 @@ public sealed class ScoreEngine
     {
         var needle = Tokens(phrase);
         return needle.Count > 0 && needle.All(haystack.Matches);
+    }
+
+    private static bool MatchesAnyToken(TokenBag haystack, string phrase)
+    {
+        var needle = Tokens(phrase);
+        return needle.Count > 0 && needle.Any(haystack.Matches);
     }
 
     private static string Stem(string token)

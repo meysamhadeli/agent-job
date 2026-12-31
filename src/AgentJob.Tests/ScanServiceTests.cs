@@ -126,44 +126,50 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteRun_skips_a_board_that_recently_rate_limited()
+    public async Task ExecuteRun_waits_out_a_cooldown_saved_by_an_earlier_scan()
     {
         var (workspaceId, runId) = await SeedWorkspaceAsync();
         var provider = new FakeProvider();
-        provider.SearchResults["C#"] = new CrawlerSearchResponse(
-            "search-1",
-            new Dictionary<string, int>(),
-            [],
-            new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
-            []);
+        var calls = 0;
+        provider.SearchHandler = _ => ++calls == 1
+            ? new CrawlerSearchResponse(
+                "search-failed",
+                new Dictionary<string, int>(),
+                [],
+                new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
+                [])
+            : new CrawlerSearchResponse(
+                "search-ok",
+                new Dictionary<string, int> { ["linkedin"] = 1 },
+                [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                [],
+                []);
         var options = new CrawlerOptions {  RateLimitCooldownMinutes = 15, RateLimitRetryCount = 0 };
+
+        await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
+
+        // A fresh service instance (like the app after a restart) still knows about the cooldown,
+        // and the board is not dropped for the whole scan: its first batch waits the countdown out
+        // (the desk can cut it short with Retry now or Skip it), so the scan never comes back empty
+        // just because the previous run ended on a 429.
         var service = CreateService(provider, options);
-
-        await service.ExecuteRunAsync(workspaceId, runId);
-
-        var secondRunId = Guid.NewGuid();
-        await using (var db = await Factory().CreateDbContextAsync())
+        var started = await service.StartScanAsync(workspaceId, "manual");
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline)
         {
-            db.ScanRuns.Add(new ScanRun
-            {
-                Id = secondRunId,
-                WorkspaceId = workspaceId,
-                Trigger = "manual",
-                Status = "running",
-                Stage = "starting",
-                StartedAt = _time.GetUtcNow(),
-            });
-            await db.SaveChangesAsync();
+            service.RetryNow(workspaceId);
+            await using var check = await Factory().CreateDbContextAsync();
+            var current = check.ScanRuns.AsNoTracking().FirstOrDefault(r => r.Id == started.Id);
+            if (current is not null && current.Status != "running") break;
+            await Task.Delay(25);
         }
-        // A fresh service instance (like the app after a restart) still knows about the cooldown.
-        await CreateService(provider, options).ExecuteRunAsync(workspaceId, secondRunId);
 
-        Assert.Single(provider.SearchRequests);
-        await using var check = await Factory().CreateDbContextAsync();
-        var second = await check.ScanRuns.FindAsync(secondRunId);
+        Assert.Equal(2, calls);
+        await using var db = await Factory().CreateDbContextAsync();
+        var second = await db.ScanRuns.FindAsync(started.Id);
         Assert.Equal("completed", second!.Status);
-        Assert.Contains("slow down", second.IssuesJson);
-        Assert.Contains("BoardCooldowns", check.AppSettings.Select(setting => setting.Key).ToList());
+        Assert.Contains("BoardCooldowns", db.AppSettings.Select(setting => setting.Key).ToList());
+        Assert.Equal(1, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
     }
 
     [Fact]
@@ -208,6 +214,97 @@ public class ScanServiceTests : IAsyncLifetime
         Assert.DoesNotContain("\"severity\":\"error\"", run.IssuesJson);
         var listing = Assert.Single(await db.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync());
         Assert.Equal("li-1", listing.ExternalId);
+    }
+
+    [Fact]
+    public async Task ExecuteRun_caps_the_desk_at_the_results_limit_across_all_keywords()
+    {
+        // Keywords are alternatives, so two of them can carry the feed past what was asked for.
+        // The desk keeps exactly the number from the settings and the report says how many were
+        // not kept.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(terms: ["C#", ".NET"], resultsPerTerm: 5, maxDetails: 0);
+        var provider = new FakeProvider();
+        static CrawlerJob Job(string id, string title) => new()
+        {
+            Id = id,
+            Site = "linkedin",
+            Title = title,
+            Company = "ACME",
+            Location = "Berlin, Germany",
+            JobUrl = $"https://www.linkedin.com/jobs/view/{id}",
+        };
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
+            "search-cs",
+            new Dictionary<string, int> { ["linkedin"] = 4 },
+            [Job("li-1", "C# Developer 1"), Job("li-2", "C# Developer 2"), Job("li-3", "C# Developer 3"), Job("li-4", "C# Developer 4")],
+            [],
+            []);
+        provider.SearchResults[".NET"] = new CrawlerSearchResponse(
+            "search-net",
+            new Dictionary<string, int> { ["linkedin"] = 4 },
+            [Job("li-5", ".NET Developer 5"), Job("li-6", ".NET Developer 6"), Job("li-7", ".NET Developer 7"), Job("li-8", ".NET Developer 8")],
+            [],
+            []);
+
+        await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var count = await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId);
+        Assert.Equal(5, count);
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Equal(8, run!.FoundCount);
+        Assert.Equal(5, run.NewCount);
+        Assert.Equal(3, run.DroppedCount);
+        Assert.Contains("reached the limit of 5 results", run.IssuesJson);
+    }
+
+    [Fact]
+    public async Task ExecuteRun_trims_the_desk_only_after_merging_duplicates()
+    {
+        // Duplicates are folded first, so the result limit counts distinct roles: trimming before
+        // the merge left the desk two listings short of the configured cap.
+        var (workspaceId, runId) = await SeedWorkspaceAsync(terms: ["C#", ".NET"], resultsPerTerm: 5, maxDetails: 0);
+        var provider = new FakeProvider();
+        static CrawlerJob Job(string id, string title) => new()
+        {
+            Id = id,
+            Site = "linkedin",
+            Title = title,
+            Company = "ACME",
+            Location = "Berlin, Germany",
+            JobUrl = $"https://www.linkedin.com/jobs/view/{id}",
+        };
+        provider.SearchResults["C#"] = new CrawlerSearchResponse(
+            "search-cs",
+            new Dictionary<string, int> { ["linkedin"] = 4 },
+            [Job("li-1", "C# Developer 1"), Job("li-2", "C# Developer 2"), Job("li-3", "C# Developer 3"), Job("li-4", "C# Developer 4")],
+            [],
+            []);
+        provider.SearchResults[".NET"] = new CrawlerSearchResponse(
+            "search-net",
+            new Dictionary<string, int> { ["linkedin"] = 4 },
+            [
+                Job("li-5", ".NET Developer 5"),
+                Job("li-6", ".NET Developer 6"),
+                Job("li-7", ".NET Developer 7"),
+                // Same company, same role as li-1: folded into it by the dedupe pass.
+                Job("li-8", "C# Developer 1"),
+            ],
+            [],
+            []);
+
+        await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var count = await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId);
+        Assert.Equal(5, count);
+        var run = await db.ScanRuns.FindAsync(runId);
+        Assert.Equal(8, run!.FoundCount);
+        Assert.Equal(5, run.NewCount);
+        Assert.Equal(1, run.MergedCount);
+        Assert.Equal(2, run.DroppedCount);
+        Assert.Contains("reached the limit of 5 results", run.IssuesJson);
+        Assert.Contains("merged into the best match", run.IssuesJson);
     }
 
     [Fact]
@@ -367,7 +464,8 @@ public class ScanServiceTests : IAsyncLifetime
                 new Dictionary<string, string> { ["indeed"] = "response status code 429 (blocked: use a proxy)" },
                 []),
         };
-        var options = new CrawlerOptions { RateLimitRetryCount = 2, RateLimitRetryDelaySeconds = 30 };
+        // One batch covers the whole term, so the run is a single board call.
+        var options = new CrawlerOptions { JobsPerBatch = 50, RateLimitRetryCount = 2, RateLimitRetryDelaySeconds = 30 };
 
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
@@ -380,6 +478,61 @@ public class ScanServiceTests : IAsyncLifetime
         // No retry countdown and no cooldown row: Indeed has no rate limit to wait out.
         Assert.Contains("\"retrySeconds\":null", run.IssuesJson);
         Assert.DoesNotContain("BoardCooldowns", db.AppSettings.Select(setting => setting.Key).ToList());
+    }
+
+    [Fact]
+    public async Task ExecuteRun_keeps_a_rate_limited_batch_queued_until_it_succeeds()
+    {
+        // A batch the board refused is not lost: the board rests for its cooldown, the batch keeps
+        // its offset and the same batch is asked again until it comes back.
+        var (workspaceId, _) = await SeedWorkspaceAsync(resultsPerTerm: 5, maxDetails: 0);
+        var calls = 0;
+        var provider = new FakeProvider
+        {
+            SearchHandler = _ => ++calls <= 2
+                ? new CrawlerSearchResponse(
+                    "search-failed",
+                    new Dictionary<string, int>(),
+                    [],
+                    new Dictionary<string, string> { ["linkedin"] = "response status code 429 (blocked: use a proxy)" },
+                    [])
+                : new CrawlerSearchResponse(
+                    "search-ok",
+                    new Dictionary<string, int> { ["linkedin"] = 1 },
+                    [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                    [],
+                    []),
+        };
+        var options = new CrawlerOptions
+        {
+            RateLimitRetryCount = 1,
+            RateLimitRetryDelaySeconds = 0,
+            RateLimitCooldownMinutes = 5,
+            LinkedInPageDelayMilliseconds = 0,
+            SearchBudgetMinutes = 0,
+        };
+        var service = CreateService(provider, options);
+        var started = await service.StartScanAsync(workspaceId, "manual");
+
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline)
+        {
+            // Cut every wait short: the fake clock does not move, so the cooldown would sleep minutes.
+            service.RetryNow(workspaceId);
+            await using var check = await Factory().CreateDbContextAsync();
+            var current = await check.ScanRuns.AsNoTracking().FirstOrDefaultAsync(r => r.Id == started.Id);
+            if (current is not null && current.Status != "running") break;
+            await Task.Delay(25);
+        }
+
+        await using var db = await Factory().CreateDbContextAsync();
+        var run = await db.ScanRuns.FindAsync(started.Id);
+        Assert.NotEqual("running", run!.Status);
+        Assert.NotEqual("failed", run.Status);
+        // The refused batch stayed queued (no board drop) and came back with its listing.
+        Assert.DoesNotContain("leaving it alone", run.IssuesJson);
+        Assert.Equal(1, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
+        Assert.True(calls >= 3);
     }
 
     [Fact]
@@ -420,8 +573,7 @@ public class ScanServiceTests : IAsyncLifetime
 
         await CreateService(provider, options, pages).ExecuteRunAsync(workspaceId, runId);
 
-        // The allowance is 2 pages, so two of the four listings got theirs read; the pages are read
-        // side by side now, so which two is not fixed.
+        // The allowance is 2 pages, so the first two listings got theirs read.
         Assert.Equal(2, pages.Requested.Count);
         Assert.Equal(2, pages.Requested.Distinct().Count());
         await using var db = await Factory().CreateDbContextAsync();
@@ -455,7 +607,7 @@ public class ScanServiceTests : IAsyncLifetime
         });
         var options = new CrawlerOptions
         {
-            LinkedInResultsPerRequest = 25,
+            JobsPerBatch = 25,
             LinkedInPageDelayMilliseconds = 0,
             LinkedInPageBudgetSeconds = 0,
             RateLimitRetryCount = 0,
@@ -642,7 +794,6 @@ public class ScanServiceTests : IAsyncLifetime
         var pages = new FakeLinkedInPages([], LinkedInPageStatus.RateLimited);
         var options = new CrawlerOptions
         {
-            BatchParallelism = 2,
             LinkedInPageDelayMilliseconds = 0,
             LinkedInPageBudgetSeconds = 0,
             RateLimitRetryCount = 0,
@@ -650,13 +801,14 @@ public class ScanServiceTests : IAsyncLifetime
 
         await CreateService(provider, options, pages).ExecuteRunAsync(workspaceId, runId);
 
-        // The first 429 ends the page reading step instead of losing the listings found: only the
-        // reads already in flight finish, the rest of the batch is left for the next scan.
-        Assert.InRange(pages.Requested.Count, 1, 2);
+        // One refusal ends the live step (the pacer's pause for it is 30 s or more) and the batch
+        // goes on instead of losing the listings found: the rest is left for the background polish,
+        // and the next batch does not start a read while the refusal is still in force.
+        Assert.Single(pages.Requested);
         await using var db = await Factory().CreateDbContextAsync();
         var run = await db.ScanRuns.FindAsync(runId);
         Assert.Equal("completed", run!.Status);
-        Assert.Contains("LinkedIn stopped answering listing pages", run.IssuesJson);
+        Assert.Contains("LinkedIn answered HTTP 429", run.IssuesJson);
         Assert.Equal(6, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
     }
 
@@ -734,7 +886,7 @@ public class ScanServiceTests : IAsyncLifetime
 
         // Without proxies LinkedIn stops at one small batch, so the paging path is exercised with
         // a bigger batch limit.
-        var options = new CrawlerOptions { LinkedInResultsPerRequest = 100, SearchBudgetMinutes = 0 };
+        var options = new CrawlerOptions { JobsPerBatch = 100, SearchBudgetMinutes = 0 };
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
         var csharpRequests = provider.SearchRequests.Where(request => request.SearchTerm == "C#").ToList();
@@ -785,7 +937,7 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 200, SearchBudgetMinutes = 0 })
+        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 200, SearchBudgetMinutes = 0 })
             .ExecuteRunAsync(workspaceId, runId);
 
         // A batch that comes back short ends that term on the board instead of paging forever.
@@ -825,7 +977,7 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 20 })
+        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 20 })
             .ExecuteRunAsync(workspaceId, runId);
 
         var requests = provider.SearchRequests.Where(r => r.SearchTerm == "C#").ToList();
@@ -879,7 +1031,7 @@ public class ScanServiceTests : IAsyncLifetime
         };
         var options = new CrawlerOptions
         {
-            LinkedInResultsPerRequest = 20,
+            JobsPerBatch = 20,
             RateLimitRetryDelaySeconds = 0,
             RateLimitCooldownMinutes = 0,
         };
@@ -897,25 +1049,21 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteRun_asks_parallel_batches_of_a_term_at_the_same_time()
+    public async Task ExecuteRun_asks_one_batch_of_a_term_at_a_time()
     {
-        // Indeed has no rate limit: a 80-result term in 20-job batches asks all four batches at
-        // once instead of waiting for each one in turn.
+        // No board gets two search calls at once: an 80-result term in 20-job batches asks the
+        // four batches one after another, so a board's per-address quota is never burned twice as
+        // fast.
         var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["indeed"]);
         var active = 0;
         var maxActive = 0;
-        var started = 0;
-        // The gate opens once four batches are in flight (or after a timeout, so a sequential
-        // scan fails the assertion instead of hanging).
-        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var provider = new FakeProvider
         {
             AsyncSearchHandler = async (request, cancellationToken) =>
             {
                 var running = Interlocked.Increment(ref active);
                 InterlockedMax(ref maxActive, running);
-                if (request.SearchTerm == "C#" && Interlocked.Increment(ref started) == 4) gate.TrySetResult();
-                await Task.WhenAny(gate.Task, Task.Delay(1500, cancellationToken));
+                await Task.Delay(20, cancellationToken);
                 Interlocked.Decrement(ref active);
                 if (request.SearchTerm != "C#") return new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []);
                 var jobs = Enumerable.Range(request.Offset + 1, request.ResultsWanted)
@@ -937,10 +1085,10 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 20, SearchBudgetMinutes = 0 })
+        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 20, SearchBudgetMinutes = 0 })
             .ExecuteRunAsync(workspaceId, runId);
 
-        Assert.Equal(4, maxActive);
+        Assert.Equal(1, maxActive);
         var requests = provider.SearchRequests.Where(r => r.SearchTerm == "C#").ToList();
         Assert.Equal([0, 20, 40, 60], requests.Select(r => r.Offset).OrderBy(offset => offset).ToList());
         await using var db = await Factory().CreateDbContextAsync();
@@ -948,10 +1096,10 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteRun_keeps_rate_limited_boards_sequential_without_proxies()
+    public async Task ExecuteRun_keeps_rate_limited_boards_sequential()
     {
-        // LinkedIn answers HTTP 429 per IP address: without proxies its batches wait for each
-        // other even when parallel batches are configured.
+        // LinkedIn answers HTTP 429 per IP address: its batches wait for each other when no
+        // proxies give each batch its own exit address.
         var (workspaceId, runId) = await SeedWorkspaceAsync(resultsPerTerm: 80, boards: ["linkedin"]);
         var active = 0;
         var maxActive = 0;
@@ -983,7 +1131,7 @@ public class ScanServiceTests : IAsyncLifetime
             },
         };
 
-        await CreateService(provider, new CrawlerOptions { LinkedInResultsPerRequest = 20, BatchParallelism = 4, SearchBudgetMinutes = 0 })
+        await CreateService(provider, new CrawlerOptions { JobsPerBatch = 20, SearchBudgetMinutes = 0 })
             .ExecuteRunAsync(workspaceId, runId);
 
         Assert.Equal(1, maxActive);
@@ -1001,10 +1149,10 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteRun_reads_several_linkedin_pages_at_the_same_time()
+    public async Task ExecuteRun_reads_linkedin_pages_one_at_a_time()
     {
-        // The listing pages of one batch are read side by side (one read per configured slot), so a
-        // batch of 10 finishes in a few paced gaps instead of ten.
+        // The listing pages of one batch are read one after the other through the pacer: the learned
+        // gap sets the pace, parallel readers only poke the board into 429.
         var (workspaceId, runId) = await SeedWorkspaceAsync(maxDetails: 10);
         var provider = new FakeProvider();
         provider.SearchResults["C#"] = new CrawlerSearchResponse(
@@ -1017,19 +1165,18 @@ public class ScanServiceTests : IAsyncLifetime
                 n => (1000000 + n).ToString(),
                 n => new LinkedInPageData($"Page description {n}", $"https://media.licdn.com/company-logo-{n}.png", null, null, null, null)))
         {
-            DelayMilliseconds = 60,
+            DelayMilliseconds = 20,
         };
 
         await CreateService(provider, new CrawlerOptions
         {
-            BatchParallelism = 4,
             LinkedInPageDelayMilliseconds = 0,
             LinkedInPageBudgetSeconds = 0,
             RateLimitRetryCount = 0,
         }, pages).ExecuteRunAsync(workspaceId, runId);
 
-        Assert.Equal(4, pages.MaxActive);
-        Assert.Equal(10, pages.Requested.Count);
+        Assert.Equal(1, pages.MaxActive);
+        Assert.Equal(Enumerable.Range(1, 10).Select(n => (1000000 + n).ToString()).ToList(), pages.Requested);
         await using var db = await Factory().CreateDbContextAsync();
         Assert.Equal(10, await db.Listings.CountAsync(l => l.WorkspaceId == workspaceId));
     }
@@ -1200,7 +1347,7 @@ public class ScanServiceTests : IAsyncLifetime
                     [])
                 : new CrawlerSearchResponse($"search-{request.SearchTerm}", new(), [], [], []),
         };
-        var options = new CrawlerOptions { LinkedInResultsPerRequest = 100, SearchBudgetMinutes = 0 };
+        var options = new CrawlerOptions { JobsPerBatch = 100, SearchBudgetMinutes = 0 };
 
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
@@ -1234,7 +1381,7 @@ public class ScanServiceTests : IAsyncLifetime
                     []);
             },
         };
-        var options = new CrawlerOptions { LinkedInResultsPerRequest = 25, SearchBudgetMinutes = 0 };
+        var options = new CrawlerOptions { JobsPerBatch = 25, SearchBudgetMinutes = 0 };
 
         await CreateService(provider, options).ExecuteRunAsync(workspaceId, runId);
 
@@ -1271,7 +1418,7 @@ public class ScanServiceTests : IAsyncLifetime
         };
         var options = new CrawlerOptions
         {
-            LinkedInResultsPerRequest = 100,
+            JobsPerBatch = 100,
             SearchBudgetMinutes = 0,
             RateLimitRetryCount = 0,
         };
@@ -1479,6 +1626,9 @@ public class ScanServiceTests : IAsyncLifetime
         private readonly List<string> requested = [];
         private int active;
         private int maxActive;
+
+        /// <summary>The fake stands in for a working browser fallback, like a desktop install.</summary>
+        public override bool CanUseBrowser => true;
 
         /// <summary>Job ids in read order. Several pages are read at once, so the list is guarded.</summary>
         public List<string> Requested

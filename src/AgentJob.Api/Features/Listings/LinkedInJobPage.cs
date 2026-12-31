@@ -5,6 +5,8 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Common;
+using AgentJob.Api.Features.Crawler;
+using Microsoft.Extensions.Options;
 
 namespace AgentJob.Api.Features.Listings;
 
@@ -45,10 +47,16 @@ public sealed record LinkedInPageResult(
 /// listing page itself is the only place those details can be filled in. Callers are responsible
 /// for spacing the requests and stopping on HTTP 429.
 /// </summary>
-public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger, LinkedInPageBrowser? browser = null)
+public partial class LinkedInJobPageClient(
+    ILogger<LinkedInJobPageClient> logger,
+    LinkedInPageBrowser? browser = null,
+    IOptions<CrawlerOptions>? crawler = null)
 {
-    private static readonly Lock HttpLock = new();
-    private static HttpClient _http = CreateClient();
+    /// <summary>
+    /// One client per proxy address of Settings → Proxy: the page reads leave through the same
+    /// exit the board search uses instead of the address the board just throttled.
+    /// </summary>
+    private readonly ProxyHttpClients _clients = new(CreateClient, crawler);
 
     /// <summary>
     /// Until when the plain requests are known to answer HTTP 429, so the automation browser is
@@ -56,7 +64,13 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
     /// </summary>
     private DateTimeOffset _browserUntil = DateTimeOffset.MinValue;
 
-    private static HttpClient CreateClient()
+    /// <summary>
+    /// True when the automation browser can take a blocked page read right now. False in the
+    /// Docker image (no Chromium): a 429 then ends the read instead of being retried.
+    /// </summary>
+    public virtual bool CanUseBrowser => browser?.CanRead == true;
+
+    private static HttpClient CreateClient(string? proxy)
     {
         var handler = new SocketsHttpHandler
         {
@@ -67,7 +81,7 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
             // Never replay cookies: once LinkedIn hands out a bot-check or session cookie, reusing
             // it makes every later request fail with HTTP 999.
             UseCookies = false,
-            Proxy = SystemProxySwitch.Instance,
+            Proxy = proxy is null ? SystemProxySwitch.Instance : CrawlerProxy.For(proxy),
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
         client.DefaultRequestHeaders.TryAddWithoutValidation(
@@ -84,25 +98,7 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
     /// Drops the pooled connections after a rate limit, so the next read starts on a new
     /// connection instead of the one LinkedIn just answered with HTTP 429.
     /// </summary>
-    private static void ResetConnections()
-    {
-        lock (HttpLock)
-        {
-            var old = _http;
-            _http = CreateClient();
-            // Disposed off the calling thread: a read that is still in flight on the old client
-            // must not fail because the pool was dropped under it.
-            _ = Task.Run(old.Dispose);
-        }
-    }
-
-    private static HttpClient Http
-    {
-        get
-        {
-            lock (HttpLock) return _http;
-        }
-    }
+    private void ResetConnections() => _clients.Reset();
 
     /// <summary>Extracts the numeric LinkedIn job id from a listing's URL or external id.</summary>
     public static string? JobIdFrom(Listing listing)
@@ -127,7 +123,7 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
         // LinkedIn's bot wall blocks this client's plain requests for a stretch of time after a
         // few reads, while the automation browser loads the same public fragment every time.
         // Once blocked, the browser is asked first and the plain client is only retried later.
-        if (browser is not null && DateTimeOffset.UtcNow < _browserUntil)
+        if (browser is { CanRead: true } && DateTimeOffset.UtcNow < _browserUntil)
         {
             var viaBrowser = await FetchInBrowserAsync(guestUrl, jobId, 429, Parse, cancellationToken);
             if (viaBrowser is { Status: LinkedInPageStatus.Ok }) return viaBrowser;
@@ -200,7 +196,7 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
     {
         try
         {
-            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseContentRead, cancellationToken);
+            using var response = await _clients.Next().GetAsync(url, HttpCompletionOption.ResponseContentRead, cancellationToken);
             var code = (int)response.StatusCode;
             if (code is 429 or 999)
             {
@@ -264,7 +260,7 @@ public partial class LinkedInJobPageClient(ILogger<LinkedInJobPageClient> logger
         Func<string, LinkedInPageData?> parse,
         CancellationToken cancellationToken)
     {
-        if (browser is null) return null;
+        if (browser is not { CanRead: true }) return null;
         logger.LogInformation("LinkedIn page {Label} answered HTTP {Code}; reading it in the automation browser", label, code);
         var html = await browser.FetchHtmlAsync(url, cancellationToken);
         if (string.IsNullOrWhiteSpace(html)) return null;

@@ -5,6 +5,8 @@ using System.Text.RegularExpressions;
 using AgentJob.Api.Data;
 using AgentJob.Api.Features.Applications;
 using AgentJob.Api.Features.Common;
+using AgentJob.Api.Features.Crawler;
+using Microsoft.Extensions.Options;
 using Microsoft.Playwright;
 
 namespace AgentJob.Api.Features.Listings;
@@ -22,9 +24,11 @@ public partial class ApplyUrlResolver(
     ILogger<ApplyUrlResolver> logger,
     LinkedInJobPageClient? pages = null,
     TimeProvider? time = null,
-    HeadlessBrowser? browser = null)
+    HeadlessBrowser? browser = null,
+    IOptions<CrawlerOptions>? crawler = null)
 {
-    private static readonly HttpClient Http = CreateClient();
+    /// <summary>One client per proxy address of Settings → Proxy, rotated per read.</summary>
+    private readonly ProxyHttpClients _clients = new(CreateClient, crawler);
     private readonly TimeProvider clock = time ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, CompanySite> sites = new(StringComparer.Ordinal);
 
@@ -651,7 +655,7 @@ public partial class ApplyUrlResolver(
         if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return null;
         try
         {
-            using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _clients.Next().GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (!response.IsSuccessStatusCode) return null;
             var media = response.Content.Headers.ContentType?.MediaType ?? "";
             if (media.Length > 0 && !media.Contains("html", StringComparison.OrdinalIgnoreCase)) return null;
@@ -688,7 +692,7 @@ public partial class ApplyUrlResolver(
         return builder.ToString();
     }
 
-    private static HttpClient CreateClient()
+    private static HttpClient CreateClient(string? proxy)
     {
         var handler = new SocketsHttpHandler
         {
@@ -697,7 +701,7 @@ public partial class ApplyUrlResolver(
             AllowAutoRedirect = true,
             MaxAutomaticRedirections = 5,
             ConnectTimeout = TimeSpan.FromSeconds(8),
-            Proxy = SystemProxySwitch.Instance,
+            Proxy = proxy is null ? SystemProxySwitch.Instance : CrawlerProxy.For(proxy),
         };
         // Employer career sites are slow (large pages, many redirects), so the request holds
         // longer than the other page readers.

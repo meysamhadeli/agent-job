@@ -23,6 +23,12 @@ public sealed record CrawlerSearchRequest
     public List<string> Sites { get; init; } = ["linkedin"];
     public int ResultsWanted { get; init; } = 25;
     public int Offset { get; init; }
+    /// <summary>
+    /// How many results the whole term still wants, so a board whose one request delivers more
+    /// than one batch (LinkedIn's public search page answers 60 cards) can hand them all over.
+    /// 0 means only <see cref="ResultsWanted"/>.
+    /// </summary>
+    public int MaxResults { get; init; }
     public int? HoursOld { get; init; }
     public bool RemoteOnly { get; init; }
     public bool EasyApplyOnly { get; init; }
