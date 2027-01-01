@@ -32,7 +32,7 @@ export const CSHARP_GERMANY_PRESET: WorkspacePayload = {
     description: '',
     location: 'Germany',
     resultsPerTerm: 1000,
-    jobsPerBatch: 10,
+    jobsPerBatch: 50,
     hoursOld: 720,
     remoteOnly: false,
     easyApplyOnly: false,

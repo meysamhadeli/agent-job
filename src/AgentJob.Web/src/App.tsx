@@ -16,6 +16,8 @@ import type {
   ListingSummary,
   ScanIssue,
   ScanRun,
+  ScanTask,
+  SearchQueueItem,
   WorkspaceDetail,
   WorkspacePayload,
   WorkspaceSummary,
@@ -25,6 +27,8 @@ const DEFAULT_FILTERS: ListingFilters = { app: 'all', q: '', sort: 'score', minS
 const STORAGE_KEY = 'autojob.workspace';
 /** Per scan run: how much of the report the bell has already shown the user. */
 const NOTIFICATION_SEEN_KEY = 'autojob.notificationSeen';
+
+import { readableError } from './readableError';
 
 const RETRY_ATTEMPT = /retry (\d+) of (\d+)/;
 const KEPT_JOBS = /(\d+) jobs? from (?:this batch|the batch)/;
@@ -290,6 +294,7 @@ export default function App() {
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [scanStarting, setScanStarting] = useState(false);
   const [scanStopping, setScanStopping] = useState(false);
+  const [polishBusy, setPolishBusy] = useState(false);
   const [presetCreating, setPresetCreating] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
   const [runHistory, setRunHistory] = useState<ScanRun[]>([]);
@@ -305,6 +310,8 @@ export default function App() {
   });
   const [scanControlBusy, setScanControlBusy] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [searchQueue, setSearchQueue] = useState<SearchQueueItem[]>([]);
+  const [queueView, setQueueView] = useState(false);
   const notifRef = useRef<HTMLDivElement | null>(null);
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
@@ -407,6 +414,29 @@ export default function App() {
   }, [activeId, filters.app, filters.sort, filters.minScore, qDebounced, reloadToken]);
 
   useEffect(() => {
+    if (!activeId) {
+      setSearchQueue([]);
+      return;
+    }
+    let cancelled = false;
+    const load = () =>
+      api
+        .listSearchQueue(activeId)
+        .then((rows) => {
+          if (!cancelled) setSearchQueue(rows);
+        })
+        .catch(() => {
+          // The queue is extra detail; the bell and feed still show the scan outcome.
+        });
+    load();
+    const timer = window.setInterval(load, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeId, reloadToken]);
+
+  useEffect(() => {
     if (!selectedId) {
       setSelected(null);
       return;
@@ -414,8 +444,18 @@ export default function App() {
     let cancelled = false;
     api
       .getListing(selectedId)
-      .then((listing) => {
-        if (!cancelled) setSelected(listing);
+      .then(async (listing) => {
+        if (cancelled) return;
+        setSelected(listing);
+        // LinkedIn cards skipped by the detail threshold are read when opened.
+        if (listing.source === 'linkedin' && (!listing.description || !listing.companyLogo)) {
+          try {
+            const detailed = await api.refreshListing(selectedId);
+            if (!cancelled) setSelected(detailed);
+          } catch {
+            // The card keeps what it already has; the reader shows nothing extra.
+          }
+        }
       })
       .catch((caught) => {
         if (!cancelled) setError(errorMessage(caught));
@@ -542,6 +582,64 @@ export default function App() {
     }
   }
 
+  async function rescanNow() {
+    if (!activeId || scanStarting || scanStopping) return;
+    if (!window.confirm('Rescan now? The live scan stops, the feed and unfinished searches are cleared, and a new scan starts.')) return;
+    setScanStarting(true);
+    setError(null);
+    try {
+      if (detail?.activeRun) {
+        setScanStopping(true);
+        await api.cancelScan(activeId);
+        // The fresh run may only start once the stopped one has written its final state.
+        let stillRunning = true;
+        for (let attempt = 0; attempt < 120 && stillRunning; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          const current = await api.getWorkspace(activeId);
+          stillRunning = Boolean(current.activeRun);
+        }
+        if (stillRunning) throw new Error('The stopped scan is still finishing. Try Rescan again in a moment.');
+      }
+      const { run } = await api.startScan(activeId);
+      setDetail((previous) => (previous && previous.id === activeId ? { ...previous, activeRun: run } : previous));
+      setWorkspaces((previous) =>
+        previous.map((workspace) => (workspace.id === activeId ? { ...workspace, scanning: true } : workspace)),
+      );
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setScanStopping(false);
+      setScanStarting(false);
+    }
+  }
+
+  async function skipQueueItem(item: SearchQueueItem) {
+    if (!activeId) return;
+    try {
+      await api.skipSearchQueueItem(activeId, item.id);
+      setSearchQueue((current) => current.filter((row) => row.id !== item.id));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  }
+
+  async function resumeRun(runId: string) {
+    if (!activeId || scanStarting || detail?.activeRun) return;
+    setScanStarting(true);
+    setError(null);
+    try {
+      const { run } = await api.resumeRun(runId);
+      setDetail((previous) => (previous && previous.id === activeId ? { ...previous, activeRun: run } : previous));
+      setWorkspaces((previous) =>
+        previous.map((workspace) => (workspace.id === activeId ? { ...workspace, scanning: true } : workspace)),
+      );
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setScanStarting(false);
+    }
+  }
+
   async function stopScan() {
     if (!activeId || scanStopping || !detail?.activeRun) return;
     setScanStopping(true);
@@ -557,6 +655,34 @@ export default function App() {
     } catch (caught) {
       setError(errorMessage(caught));
       setScanStopping(false);
+    }
+  }
+
+  async function stopPolish() {
+    if (!activeId || polishBusy) return;
+    setPolishBusy(true);
+    setError(null);
+    try {
+      await api.stopPolish(activeId);
+      setDetail(await api.getWorkspace(activeId));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setPolishBusy(false);
+    }
+  }
+
+  async function resumePolish() {
+    if (!activeId || polishBusy) return;
+    setPolishBusy(true);
+    setError(null);
+    try {
+      await api.resumePolish(activeId);
+      setDetail(await api.getWorkspace(activeId));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setPolishBusy(false);
     }
   }
 
@@ -986,14 +1112,37 @@ export default function App() {
                 </button>
               </div>
               {detail?.activeRun ? (
-                <button
-                  type="button"
-                  className="btn primary icon-text scan-btn is-scanning"
-                  disabled
-                  title="A scan is running. Use Stop in the scan bar to end it."
-                >
-                  <RadarIcon /> Scanning…
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn primary icon-text scan-btn is-scanning"
+                    disabled
+                    title="A scan is running. Use Stop in the scan bar to end it."
+                  >
+                    <RadarIcon /> Scanning…
+                  </button>
+                  <button
+                    type="button"
+                    className="btn subtle small"
+                    disabled={scanStarting || scanStopping}
+                    title="Stop the live scan, clear the feed and start over."
+                    onClick={() => void rescanNow()}
+                  >
+                    {scanStarting ? 'Starting…' : 'New scan'}
+                  </button>
+                </>
+              ) : detail?.lastRun && detail.remainingSearches > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn subtle small"
+                    disabled={scanStarting}
+                    title="Start a new scan and clear the unfinished one."
+                    onClick={() => void startScan()}
+                  >
+                    New scan
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
@@ -1026,12 +1175,52 @@ export default function App() {
             </div>
           )}
 
+          {!detail?.activeRun && detail?.lastRun && detail.remainingSearches > 0 && (
+            <div className="scan-ribbon" role="status">
+              <strong className="scan-ribbon-label">
+                Scan stopped — {detail.remainingSearches} {detail.remainingSearches === 1 ? 'search' : 'searches'} left
+              </strong>
+              <button
+                type="button"
+                className="btn primary small"
+                disabled={scanStarting}
+                onClick={() => void resumeRun(detail.lastRun!.id)}
+              >
+                {scanStarting ? 'Resuming…' : 'Resume'}
+              </button>
+            </div>
+          )}
+
           {!detail?.activeRun && finishing && (
             <div className="scan-ribbon" role="status">
               <span className="scan-pulse" aria-hidden="true" />
               <strong className="scan-ribbon-label">
                 Finishing listings — reading company logos, full descriptions and match scores
               </strong>
+              <button
+                type="button"
+                className="scan-stop"
+                disabled={polishBusy}
+                onClick={() => void stopPolish()}
+              >
+                {polishBusy ? 'Stopping…' : 'Stop'}
+              </button>
+            </div>
+          )}
+
+          {!detail?.activeRun && !finishing && detail?.polishStopped && (
+            <div className="scan-ribbon" role="status">
+              <strong className="scan-ribbon-label">
+                Finishing paused — resume to read company logos, full descriptions and match scores
+              </strong>
+              <button
+                type="button"
+                className="btn primary small"
+                disabled={polishBusy}
+                onClick={() => void resumePolish()}
+              >
+                {polishBusy ? 'Resuming…' : 'Resume'}
+              </button>
             </div>
           )}
 
@@ -1064,6 +1253,12 @@ export default function App() {
               scanning={Boolean(detail?.activeRun)}
               loadingMore={loadingMore}
               onLoadMore={() => void loadMore()}
+              queue={searchQueue}
+              queueView={queueView}
+              onQueueViewChange={setQueueView}
+              canResume={!scanStarting && !detail?.activeRun}
+              onRetryQueueItem={(item) => void resumeRun(item.runId)}
+              onSkipQueueItem={(item) => void skipQueueItem(item)}
             />
             <ListingReader
               listing={selected}

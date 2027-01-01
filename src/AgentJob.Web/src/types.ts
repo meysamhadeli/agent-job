@@ -71,6 +71,30 @@ export interface ScanRun {
   error: string | null;
 }
 
+export interface ScanTask {
+  id: string;
+  term: string;
+  board: string;
+  status: string;
+  nextOffset: number;
+  attempts: number;
+  lastError: string | null;
+  nextAttemptAt: string | null;
+  updatedAt: string;
+}
+
+/** A failed search waiting in the queue; `runId` is the run that can resume it. */
+export interface SearchQueueItem {
+  id: string;
+  runId: string;
+  term: string;
+  board: string;
+  nextOffset: number;
+  attempts: number;
+  lastError: string | null;
+  updatedAt: string;
+}
+
 export interface ListingStats {
   total: number;
   strongMatches: number;
@@ -126,6 +150,12 @@ export interface WorkspaceDetail {
   lastRun: ScanRun | null;
   /** True while the API is still finishing listings (logos, descriptions, scores) in the background. */
   polishing: boolean;
+  /** Listings the background finish pass has not reached yet. */
+  polishRemaining: number;
+  /** True when the user stopped the finish pass; Resume continues it. */
+  polishStopped: boolean;
+  /** Searches of the last run that never finished; Resume remaining continues them. */
+  remainingSearches: number;
 }
 
 export interface WorkspacePayload {

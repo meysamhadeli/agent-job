@@ -47,11 +47,35 @@ public sealed class ScanService(
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _retrySignals = new();
     private readonly ConcurrentDictionary<Guid, HashSet<string>> _skippedBoards = new();
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _polishing = new();
+    private readonly ConcurrentDictionary<Guid, int> _polishLeft = new();
+    private readonly ConcurrentDictionary<Guid, bool> _polishStopped = new();
 
     public bool IsActive(Guid workspaceId) => _active.ContainsKey(workspaceId);
 
     /// <summary>True while the background polish is finishing this workspace's listings.</summary>
     public bool IsPolishing(Guid workspaceId) => _polishing.ContainsKey(workspaceId);
+
+    /// <summary>True when the user stopped the finish step and it has not been resumed yet.</summary>
+    public bool IsPolishStopped(Guid workspaceId) => _polishStopped.ContainsKey(workspaceId);
+
+    /// <summary>Stops the running finish step; it stays stopped until <see cref="ResumePolishing"/>.</summary>
+    public bool StopPolishing(Guid workspaceId)
+    {
+        if (!_polishing.ContainsKey(workspaceId)) return false;
+        CancelPolishing(workspaceId);
+        _polishStopped[workspaceId] = true;
+        return true;
+    }
+
+    /// <summary>Continues the finish step of a workspace from its unfinished listings.</summary>
+    public void ResumePolishing(Guid workspaceId)
+    {
+        _polishStopped.TryRemove(workspaceId, out _);
+        _ = Task.Run(() => PolishWorkspaceAsync(workspaceId), CancellationToken.None);
+    }
+
+    /// <summary>Listings the background polish has not finished yet in its current pass.</summary>
+    public int PolishRemaining(Guid workspaceId) => _polishLeft.TryGetValue(workspaceId, out var left) ? left : 0;
 
     /// <summary>Cuts the rate-limit pause short so the board is asked again right away.</summary>
     public bool RetryNow(Guid workspaceId)
@@ -81,6 +105,7 @@ public sealed class ScanService(
     /// <summary>Stops the background finish step of a workspace: a scan rebuilds the feed anyway.</summary>
     private void CancelPolishing(Guid workspaceId)
     {
+        _polishStopped.TryRemove(workspaceId, out _);
         if (!_polishing.TryRemove(workspaceId, out var cancel)) return;
         try { cancel.Cancel(); } catch (ObjectDisposedException) { /* already done */ }
     }
@@ -104,10 +129,12 @@ public sealed class ScanService(
         }
     }
 
+    /// <summary>Starts a scan. A resume continues the unfinished tasks of an earlier run instead of starting over.</summary>
     public async Task<ScanRunDto> StartScanAsync(
         Guid workspaceId,
         string trigger,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Guid? resumeFromRunId = null)
     {
         var cancellation = new CancellationTokenSource();
         if (!_active.TryAdd(workspaceId, cancellation))
@@ -121,6 +148,9 @@ public sealed class ScanService(
             await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
             var workspace = await db.Workspaces.FindAsync([workspaceId], cancellationToken)
                 ?? throw new NotFoundException("Workspace not found.");
+            if (resumeFromRunId is { } previousRunId
+                && !await db.ScanTasks.AnyAsync(t => t.RunId == previousRunId && t.Status != "done", cancellationToken))
+                throw new ConflictException("Nothing is left to resume in this scan.");
             var run = new ScanRun
             {
                 Id = Guid.NewGuid(),
@@ -137,7 +167,7 @@ public sealed class ScanService(
             {
                 try
                 {
-                    await ExecuteRunAsync(workspaceId, runId, cancellation.Token);
+                    await ExecuteRunAsync(workspaceId, runId, cancellation.Token, resumeFromRunId);
                 }
                 catch (Exception error)
                 {
@@ -156,11 +186,17 @@ public sealed class ScanService(
                 }
                 finally
                 {
+                    var stopped = cancellation.IsCancellationRequested;
                     if (_active.TryRemove(workspaceId, out var owned)) owned.Dispose();
                     _retrySignals.TryRemove(workspaceId, out _);
                     _skippedBoards.TryRemove(workspaceId, out _);
                     try
                     {
+                        // A user stop is not an error: its unfinished searches stay pending, out of the failed queue.
+                        if (stopped)
+                            await PendOpenSearchesAsync(runId, CancellationToken.None);
+                        else
+                            await FailOpenSearchesAsync(runId, "Stopped before this search finished.", CancellationToken.None);
                         // A run must never be left marked as running once its task has ended.
                         await MarkRunFinalIfRunningAsync(workspaceId, runId, "failed", "The scan stopped unexpectedly before it could save its result.");
                     }
@@ -190,6 +226,42 @@ public sealed class ScanService(
         }
     }
 
+    /// <summary>Marks the searches of a finished run that never completed as failed, so the queue keeps them.</summary>
+    private async Task FailOpenSearchesAsync(Guid runId, string reason, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var open = await db.ScanTasks
+            .Where(t => t.RunId == runId && t.Status != "done" && t.Status != "failed")
+            .ToListAsync(cancellationToken);
+        if (open.Count == 0) return;
+        var now = time.GetUtcNow();
+        foreach (var task in open)
+        {
+            task.Status = "failed";
+            task.LastError = reason;
+            task.Attempts = Math.Min(task.Attempts + 1, MaxSearchTries);
+            task.UpdatedAt = now;
+        }
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>Leaves the searches a user-stopped run never finished as pending, so a manual resume still picks them up.</summary>
+    private async Task PendOpenSearchesAsync(Guid runId, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var open = await db.ScanTasks
+            .Where(t => t.RunId == runId && t.Status != "done" && t.Status != "failed")
+            .ToListAsync(cancellationToken);
+        if (open.Count == 0) return;
+        var now = time.GetUtcNow();
+        foreach (var task in open)
+        {
+            task.Status = "pending";
+            task.UpdatedAt = now;
+        }
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
     public async Task RecoverInterruptedAsync(CancellationToken cancellationToken = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -199,10 +271,14 @@ public sealed class ScanService(
         {
             run.Status = "failed";
             run.Stage = "interrupted";
-            run.Error = "The app stopped before this scan finished.";
+            run.Error = "The app stopped before this scan finished. Resume the remaining searches or rescan from scratch.";
             run.FinishedAt = now;
         }
         if (running.Count > 0) await db.SaveChangesAsync(cancellationToken);
+        // An app restart or lost connection is not a failed try: the unfinished searches keep their
+        // offset as pending, so the user can resume them without the queue's attempt limit counting it.
+        foreach (var run in running)
+            await PendOpenSearchesAsync(run.Id, cancellationToken);
 
         // A scan that stopped mid-run left the listings of an unfinished batch without score,
         // logo or details. Finish them in the background (the same way a finished batch is
@@ -235,8 +311,101 @@ public sealed class ScanService(
         if (unfinished) _ = Task.Run(() => PolishWorkspaceAsync(workspaceId), CancellationToken.None);
     }
 
+    /// <summary>Failed tries after which a queued search is dropped from the queue.</summary>
+    public const int MaxSearchTries = 3;
+
+    /// <summary>The newest row of each term and board, keeping only the failed ones.</summary>
+    public static List<ScanTask> LatestFailed(IEnumerable<ScanTask> rowsNewestFirst) =>
+        rowsNewestFirst
+            .GroupBy(t => (Term: t.Term.ToLowerInvariant(), Board: t.Board.ToLowerInvariant()))
+            .Select(group => group.First())
+            .Where(t => t.Status == "failed")
+            .ToList();
+
+    /// <summary>Resumes the queued searches that are due and drops those that used up their tries.</summary>
+    public async Task ResumeDueSearchesAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var now = time.GetUtcNow();
+        var workspaceIds = await db.ScanTasks.AsNoTracking()
+            .Where(t => t.Status == "failed")
+            .Select(t => t.WorkspaceId)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+        foreach (var workspaceId in workspaceIds)
+        {
+            if (IsActive(workspaceId)) continue;
+            var rows = await db.ScanTasks
+                .Where(t => t.WorkspaceId == workspaceId)
+                .OrderByDescending(t => t.UpdatedAt)
+                .Take(5000)
+                .ToListAsync(cancellationToken);
+            var failed = LatestFailed(rows);
+            // Searches that used up their automatic tries stay in the queue as failed (Retry or Skip by hand).
+            var due = failed
+                .Where(t => t.Attempts < MaxSearchTries &&
+                    (t.NextAttemptAt ?? t.UpdatedAt + TimeSpan.FromMinutes(2 * t.Attempts)) <= now)
+                .OrderByDescending(t => t.UpdatedAt)
+                .FirstOrDefault();
+            if (due is null) continue;
+            try
+            {
+                await ResumeScanAsync(due.RunId, cancellationToken);
+            }
+            catch (ConflictException)
+            {
+                // Nothing left to resume in that run.
+            }
+        }
+        await ResumeInterruptedRunsAsync(cancellationToken);
+    }
+
+    /// <summary>Continues the searches an app restart left pending. A user stop is not resumed.</summary>
+    private async Task ResumeInterruptedRunsAsync(CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var interrupted = await db.ScanRuns.AsNoTracking()
+            .Where(r => r.Stage == "interrupted")
+            .ToListAsync(cancellationToken);
+        foreach (var run in interrupted)
+        {
+            if (IsActive(run.WorkspaceId)) continue;
+            var newest = await db.ScanRuns.AsNoTracking()
+                .Where(r => r.WorkspaceId == run.WorkspaceId)
+                .OrderByDescending(r => r.StartedAt)
+                .Select(r => r.Id)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (newest != run.Id) continue;
+            if (!await db.ScanTasks.AnyAsync(t => t.RunId == run.Id && t.Status == "pending", cancellationToken)) continue;
+            try
+            {
+                await ResumeScanAsync(run.Id, cancellationToken);
+            }
+            catch (ConflictException)
+            {
+                // Nothing left to resume in that run.
+            }
+        }
+    }
+
+    /// <summary>Opens a new run that continues the unfinished searches of an earlier run.</summary>
+    public async Task<ScanRunDto> ResumeScanAsync(Guid runId, CancellationToken cancellationToken = default, bool resetTries = false)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var source = await db.ScanRuns.FirstOrDefaultAsync(r => r.Id == runId, cancellationToken)
+            ?? throw new NotFoundException("Scan run not found.");
+        if (resetTries)
+        {
+            // A manual retry starts the automatic attempt count over.
+            var failed = await db.ScanTasks.Where(t => t.RunId == runId && t.Status == "failed").ToListAsync(cancellationToken);
+            foreach (var task in failed) task.Attempts = 0;
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        return await StartScanAsync(source.WorkspaceId, "resume", cancellationToken, runId);
+    }
+
     /// <summary>Runs one scan for an existing run row. StartScanAsync calls this in the background.</summary>
-    public async Task ExecuteRunAsync(Guid workspaceId, Guid runId, CancellationToken cancellationToken = default)
+    public async Task ExecuteRunAsync(Guid workspaceId, Guid runId, CancellationToken cancellationToken = default, Guid? resumeFromRunId = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var workspace = await db.Workspaces.FindAsync([workspaceId], cancellationToken)
@@ -306,13 +475,28 @@ public sealed class ScanService(
             // A scan replaces the workspace feed: every listing from earlier runs is dropped so
             // the desk shows only what this run's keywords found. The dependents of those listings
             // go with them, otherwise attempts and contacts would point at jobs that no longer exist.
-            await UpdateStageAsync(db, run, "Clearing old listings", cancellationToken);
-            var cleared = await ClearListingsAsync(db, workspaceId, cancellationToken);
-            if (cleared > 0)
-                logger.LogInformation("Scan {RunId} cleared {Count} old listing(s) for workspace {WorkspaceId}", runId, cleared, workspaceId);
-
-            var existing = new List<Listing>();
+            // A resumed run keeps the feed it already has and loads it, so a posting found again is
+            // merged instead of inserted twice (the unique index would reject it).
+            List<Listing> existing;
+            if (resumeFromRunId is null)
+            {
+                await UpdateStageAsync(db, run, "Clearing old listings", cancellationToken);
+                var cleared = await ClearListingsAsync(db, workspaceId, cancellationToken);
+                if (cleared > 0)
+                    logger.LogInformation("Scan {RunId} cleared {Count} old listing(s) for workspace {WorkspaceId}", runId, cleared, workspaceId);
+                // A fresh rescan starts without previous tracks: old search rows (failed, pending or
+                // unfinished) must not reappear in the queue or be resumed by the scheduler.
+                await db.ScanTasks.Where(t => t.WorkspaceId == workspaceId && t.RunId != runId).ExecuteDeleteAsync(cancellationToken);
+                existing = new List<Listing>();
+            }
+            else
+            {
+                await UpdateStageAsync(db, run, "Resuming unfinished searches", cancellationToken);
+                existing = await db.Listings.Where(l => l.WorkspaceId == workspaceId).ToListAsync(cancellationToken);
+            }
             var byKey = new Dictionary<string, Listing>(StringComparer.OrdinalIgnoreCase);
+            foreach (var known in existing)
+                byKey.TryAdd(ListingMapping.Key(known.Source, known.ExternalId), known);
             var newListings = new List<NewListing>();
             var scoreContext = new ScoreContext(ResumeText: resumeText, Keywords: keywords);
             var detailKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -428,6 +612,62 @@ public sealed class ScanService(
             var rateLimitStreak = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             const int LowYieldPagesBeforeStop = 2;
             string OffsetKey(string term, string site) => $"{term}\u001f{site}";
+            // One row per board and term of this run: the resume point and the failure state. A resumed
+            // run starts from the offsets the earlier run left behind and skips the terms it finished.
+            var taskRows = new Dictionary<string, ScanTask>(StringComparer.OrdinalIgnoreCase);
+            var carriedAttempts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            // A search counts one failed try per run, however many of its batches the board refused.
+            var failedThisRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (resumeFromRunId is { } previousRunId)
+            {
+                var previousTasks = await db.ScanTasks.Where(t => t.RunId == previousRunId).ToListAsync(cancellationToken);
+                foreach (var task in previousTasks) carriedAttempts[OffsetKey(task.Term, task.Board)] = task.Attempts;
+                foreach (var task in previousTasks.Where(t => t.Status != "done"))
+                    boardOffsets[OffsetKey(task.Term, task.Board)] = task.NextOffset;
+                foreach (var term in terms)
+                {
+                    var termTasks = previousTasks.Where(t => t.Term.Equals(term, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (termTasks.Count > 0 && termTasks.All(t => t.Status == "done")) termsDone.Add(term);
+                }
+            }
+            ScanTask TaskFor(string term, string site)
+            {
+                var key = OffsetKey(term, site);
+                if (taskRows.TryGetValue(key, out var existingTask)) return existingTask;
+                var created = new ScanTask
+                {
+                    Id = Guid.NewGuid(),
+                    RunId = runId,
+                    WorkspaceId = workspaceId,
+                    Term = term,
+                    Board = site,
+                    Status = "pending",
+                    Attempts = carriedAttempts.GetValueOrDefault(key),
+                    NextOffset = boardOffsets.GetValueOrDefault(key),
+                    UpdatedAt = time.GetUtcNow(),
+                };
+                taskRows[key] = created;
+                db.ScanTasks.Add(created);
+                return created;
+            }
+            // Shows the search in the failed searches grid while its rate-limit retry waits.
+            async Task MarkSearchFailedAsync(string term, string site, string reason)
+            {
+                var row = TaskFor(term, site);
+                row.Status = "failed";
+                row.LastError = reason;
+                row.UpdatedAt = time.GetUtcNow();
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            // Every search gets its row before the first request, so a run stopped before a batch
+            // ends still leaves its unfinished searches in the queue.
+            foreach (var term in terms)
+                foreach (var site in activeSites)
+                {
+                    var queued = TaskFor(term, site);
+                    if (termsDone.Contains(term)) queued.Status = "done";
+                }
+            await db.SaveChangesAsync(cancellationToken);
             while (!stopSearching && termsDone.Count < terms.Count)
             {
                 foreach (var term in terms)
@@ -483,9 +723,33 @@ public sealed class ScanService(
                         // give instead of ending its run with a handful of jobs.
                         if (_rateLimitedUntil.TryGetValue(site, out var cooldownUntil) && cooldownUntil > time.GetUtcNow())
                         {
-                            await WaitForBoardCooldownAsync(db, run, term, site, cooldownUntil, issues, cancellationToken);
+                            // The search waits in the failed searches grid while the board cools down,
+                            // so the user sees the 429 there too. A stop during the wait is not a failure.
+                            var waitTask = TaskFor(term, site);
+                            waitTask.Status = "failed";
+                            waitTask.LastError = $"{site} answered HTTP 429; the search resumes after the cooldown.";
+                            waitTask.NextAttemptAt = cooldownUntil;
+                            waitTask.UpdatedAt = time.GetUtcNow();
+                            await db.SaveChangesAsync(cancellationToken);
+                            try
+                            {
+                                await WaitForBoardCooldownAsync(db, run, term, site, cooldownUntil, issues, cancellationToken);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                waitTask.Status = "pending";
+                                waitTask.LastError = null;
+                                waitTask.NextAttemptAt = null;
+                                waitTask.UpdatedAt = time.GetUtcNow();
+                                await db.SaveChangesAsync(CancellationToken.None);
+                                throw;
+                            }
                             if (IsBoardSkipped(workspaceId, site))
                             {
+                                waitTask.Status = "done";
+                                waitTask.LastError = "Skipped for the rest of this scan.";
+                                waitTask.NextAttemptAt = null;
+                                waitTask.UpdatedAt = time.GetUtcNow();
                                 activeSites.RemoveAll(candidate => string.Equals(candidate, site, StringComparison.OrdinalIgnoreCase));
                                 skippedBoards.Add(site);
                                 AddIssue(issues, new ScanIssue(
@@ -589,6 +853,7 @@ public sealed class ScanService(
                                     // the batch goes to the board's cooldown instead and is asked again from
                                     // the same offset once the cooldown is over.
                                     retriesUsed++;
+                                    await MarkSearchFailedAsync(term, site, $"{site} answered HTTP 429; retry {retriesUsed} of {maxRateLimitRetries} is queued.");
                                     if (await PauseForRateLimitAsync(db, run, term, site, retriesUsed, maxRateLimitRetries, retryDelay, issues, KeptJobs(attempts, site), cancellationToken))
                                     {
                                         boardSkipped = true;
@@ -609,6 +874,7 @@ public sealed class ScanService(
                                     !pacer.IsBlocked() && retriesUsed < maxRateLimitRetries)
                                 {
                                     retriesUsed++;
+                                    await MarkSearchFailedAsync(term, site, $"{site} answered HTTP 429; retry {retriesUsed} of {maxRateLimitRetries} is queued.");
                                     if (await PauseForRateLimitAsync(db, run, term, site, retriesUsed, maxRateLimitRetries, retryDelay, issues, KeptJobs(attempts, site), cancellationToken))
                                     {
                                         boardSkipped = true;
@@ -746,18 +1012,15 @@ public sealed class ScanService(
                         // whose title and preview name neither the search keywords nor the description
                         // is dropped before its posting page is read: the page read is the slow part.
                         DropNonMatchingPreviews(batchNew, scoreRun, existing, newListings, byKey);
-                        // The batch is complete now: read its LinkedIn pages, fill in company logos
-                        // and structured descriptions and score it, then hand the finished listings
-                        // to the database so the desk shows every batch once, already complete.
+                        // The batch is saved as fetched; scores, company logos and full descriptions come
+                        // after the last batch, so every search page is read before any posting page.
                         if (batchNew.Count > 0)
                         {
                             await UpdateStageAsync(
                                 db,
                                 run,
-                                $"Completing {batchNew.Count} new listing{(batchNew.Count == 1 ? "" : "s")}",
+                                $"Saving {batchNew.Count} new listing{(batchNew.Count == 1 ? "" : "s")}",
                                 cancellationToken);
-                            await EnrichBatchAsync(db, run, batchNew, existing, options, issues, enrichment, cancellationToken);
-                            await ScoreBatchAsync(db, run, scoreRun, batchNew, existing, newListings, byKey, cancellationToken);
                             foreach (var listing in batchNew)
                             {
                                 if (existing.Contains(listing)) db.Listings.Add(listing);
@@ -768,6 +1031,7 @@ public sealed class ScanService(
                         if (resultsLimit > 0 && newListings.Count >= resultsLimit) stopSearching = true;
                         unsavedBatch.Clear();
                         var retryAfterCooldown = false;
+                        string? taskError = null;
                         if (boardSkipped || !string.IsNullOrEmpty(boardMessage))
                         {
                             // The batch stopped early: say what the board answered and keep the jobs it
@@ -776,6 +1040,7 @@ public sealed class ScanService(
                                 ? $" {newOnPage} job{(newOnPage == 1 ? "" : "s")} from this batch {(newOnPage == 1 ? "was" : "were")} kept."
                                 : "";
                             var reason = ReadableBoardError(boardMessage) + kept + (boardSkipped ? " Skipped for the rest of this scan." : "");
+                            taskError = reason;
                             ClearBoardWaitIssues(issues, site);
                             var rateLimited = RecordBoardFailure(issues, site, term, reason, skippedBoards, activeSites, boardFailures, MaxBoardFailures);
                             if (rateLimited)
@@ -882,6 +1147,16 @@ public sealed class ScanService(
                         else
                             nextOffset = offset + Math.Min(pageSize, Math.Max(CrawlerOptions.MaxPageSize, returned));
                         boardOffsets[OffsetKey(term, site)] = nextOffset;
+                        var boardTask = TaskFor(term, site);
+                        boardTask.NextOffset = nextOffset;
+                        boardTask.Status = taskError is not null ? "failed" : nextOffset >= target ? "done" : "pending";
+                        boardTask.LastError = taskError;
+                        var countsAsTry = taskError is not null && failedThisRun.Add(OffsetKey(term, site));
+                        boardTask.Attempts = taskError is null ? 0 : countsAsTry ? Math.Min(boardTask.Attempts + 1, MaxSearchTries) : boardTask.Attempts;
+                        DateTimeOffset? nextAttempt = null;
+                        if (taskError is not null && _rateLimitedUntil.TryGetValue(site, out var retryUntil)) nextAttempt = retryUntil;
+                        boardTask.NextAttemptAt = nextAttempt;
+                        boardTask.UpdatedAt = time.GetUtcNow();
                         jobsThisTerm += returned;
                         newThisTerm += newOnPage;
                         termFound[term] += newOnPage;
@@ -907,11 +1182,55 @@ public sealed class ScanService(
                     var waitingForBoard = activeSites.Any(IsRateLimited);
                     if (!boardsLeft || (newThisTerm == 0 && !waitingForBoard) || termLowYield[term] >= LowYieldPagesBeforeStop)
                         termsDone.Add(term);
+                    if (termsDone.Contains(term))
+                    {
+                        // The term is finished: its boards are done, except those that failed or were
+                        // skipped for the rest of the scan, which a resume picks up.
+                        foreach (var openTask in taskRows.Values.Where(t =>
+                                     t.Term.Equals(term, StringComparison.OrdinalIgnoreCase) && t.Status != "failed"))
+                        {
+                            var isSkipped = skippedBoards.Contains(openTask.Board);
+                            openTask.Status = isSkipped ? "failed" : "done";
+                            openTask.LastError = isSkipped ? "Skipped for the rest of this scan." : null;
+                            openTask.UpdatedAt = time.GetUtcNow();
+                        }
+                        await db.SaveChangesAsync(cancellationToken);
+                    }
                     // No board is left to ask (all rate limited or repeatedly failing): end this scan.
                     if (activeSites.Count == 0) stopSearching = true;
                 }
             }
+            // Every search batch is fetched first. Then the listings are scored on their card text,
+            // and only the survivors get their posting page and logo, in batches of the detail size.
+            var fetched = newListings.Select(item => item.Listing).ToList();
+            if (fetched.Count > 0)
+            {
+                await ScoreBatchAsync(db, run, scoreRun, fetched, existing, newListings, byKey, cancellationToken);
+                var survivors = newListings.Select(item => item.Listing).ToList();
+                for (var start = 0; start < survivors.Count; start += CrawlerOptions.MaxDetailBatchSize)
+                {
+                    var chunk = survivors.Skip(start).Take(CrawlerOptions.MaxDetailBatchSize).ToList();
+                    await EnrichBatchAsync(db, run, chunk, existing, options, issues, enrichment, cancellationToken);
+                    // A read that failed or ran out of allowance is not asked again inside this phase:
+                    // the background polish picks those listings up after the scan.
+                    enrichment.LinkedInPending.Clear();
+                    foreach (var listing in chunk)
+                        ListingMapping.StoreScore(listing, scorer.Score(ListingMapping.ToText(listing), scoreRun.Profile, scoreRun.Today, scoreRun.Context));
+                    await db.SaveChangesAsync(cancellationToken);
+                }
+            }
+
             foreach (var term in terms) termCounts[term] = termFound.GetValueOrDefault(term);
+            // The desk is full: nothing is left to resume, so the open tasks are closed.
+            if (resultsLimit > 0 && newListings.Count >= resultsLimit)
+            {
+                foreach (var capped in taskRows.Values.Where(t => t.Status != "done"))
+                {
+                    capped.Status = "done";
+                    capped.UpdatedAt = time.GetUtcNow();
+                }
+                await db.SaveChangesAsync(cancellationToken);
+            }
 
             logger.LogInformation(
                 "Scan {RunId} search finished in {Elapsed:0.#} s: {Found} found, {New} new, {Requests} requests",
@@ -1857,7 +2176,8 @@ public sealed class ScanService(
         List<ScanIssue> issues,
         BatchEnrichment enrichment,
         CancellationToken cancellationToken,
-        bool patient = false)
+        bool patient = false,
+        TimeSpan? patientWindow = null)
     {
         if (batch.Count == 0) return;
 
@@ -1897,7 +2217,7 @@ public sealed class ScanService(
                     Math.Max(0, options.MaxDetailsPerRun),
                     // The polish pauses through rate limits, so its page allowance has to outlast them.
                     patient
-                        ? TimeSpan.FromMinutes(60)
+                        ? patientWindow ?? PolishWindow
                         : TimeSpan.FromSeconds(Math.Max(0, crawlerOptions?.Value.LinkedInPageBudgetSeconds ?? 0)),
                     time);
                 await EnrichLinkedInAsync(db, run, batch, options, issues, enrichment, pages, patient, cancellationToken);
@@ -2099,6 +2419,7 @@ public sealed class ScanService(
         bool NeedsPage(Listing listing) =>
             LinkedInJobPageClient.JobIdFrom(listing) is not null &&
             ListingScope.IsTracked(listing.Source, listing.PostedDate, options, now) &&
+            listing.Score >= (crawlerOptions?.Value.LinkedInDetailMinScore ?? 0) &&
             (string.IsNullOrWhiteSpace(listing.CompanyLogo) ||
              string.IsNullOrWhiteSpace(listing.ApplicantsText) ||
              !LinkedInPageMapping.LooksStructured(listing.Description));
@@ -2176,7 +2497,7 @@ public sealed class ScanService(
                 skipped.AddRange(candidates.Skip(index));
                 break;
             }
-            await ReportStageAsync(db, run, $"Reading LinkedIn listing pages ({read + 1} of {candidates.Count})", cancellationToken);
+            await ReportStageAsync(db, run, "Reading listing pages", cancellationToken);
             LinkedInPageResult result;
             await using (var turn = await pacer.AcquireAsync(cancellationToken))
             {
@@ -2471,14 +2792,27 @@ public sealed class ScanService(
             await db.SaveChangesAsync(cancel.Token);
             // The best matches come first: LinkedIn limits its listing pages per IP, so the cards
             // the desk shows at the top are the ones that get their picture and full text first.
-            var unfinished = listings.Where(NeedsPolish).OrderByDescending(listing => listing.Score).ToList();
+            var linkedInMinScore = crawlerOptions?.Value.LinkedInDetailMinScore ?? 0;
+            var unfinished = listings
+                .Where(NeedsPolish)
+                .Where(listing => !IsLinkedIn(listing) || listing.Score >= linkedInMinScore)
+                .OrderByDescending(listing => listing.Score)
+                .ToList();
             logger.LogInformation(
                 "Finishing {Count} listing(s) an earlier scan left behind in workspace {WorkspaceId}",
                 unfinished.Count, workspaceId);
-            foreach (var chunk in unfinished.Chunk(Math.Max(1, CrawlerOptions.PolishChunkSize)))
+            var deadline = time.GetUtcNow() + PolishWindow;
+            _polishLeft[workspaceId] = unfinished.Count;
+            // One listing per step, so the "left" count on the desk drops after every finished row.
+            foreach (var chunk in unfinished.Chunk(1))
             {
                 if (IsActive(workspaceId) || cancel.IsCancellationRequested) return;
-                await EnrichBatchAsync(db, null, chunk, listings, options, issues, enrichment, cancel.Token, patient: true);
+                var windowLeft = deadline - time.GetUtcNow();
+                if (windowLeft <= TimeSpan.Zero) break;
+                await EnrichBatchAsync(db, null, chunk, listings, options, issues, enrichment, cancel.Token, patient: true, patientWindow: windowLeft);
+                _polishLeft[workspaceId] = Math.Max(0, PolishRemaining(workspaceId) - chunk.Length);
+                // A listing this pass already asked once is not asked again; the next scan retries it.
+                enrichment.LinkedInPending.Clear();
                 // The page read may have replaced the preview text with the posting's own
                 // description, so the score is taken again from what the desk now shows.
                 foreach (var listing in chunk) ScoreListing(listing);
@@ -2517,6 +2851,7 @@ public sealed class ScanService(
         finally
         {
             _polishing.TryRemove(new KeyValuePair<Guid, CancellationTokenSource>(workspaceId, cancel));
+            _polishLeft.TryRemove(workspaceId, out _);
             await PersistLinkedInPageGapAsync();
         }
     }
@@ -2625,6 +2960,9 @@ public sealed class ScanService(
     /// again by the next scan.
     /// </summary>
     private const int PatientBlockLimit = 3;
+
+    /// <summary>Longest the background polish works through one pass before the rest waits for the next scan.</summary>
+    private static readonly TimeSpan PolishWindow = TimeSpan.FromMinutes(20);
 
     private const int PatientSaveEvery = 1;
 

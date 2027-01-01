@@ -80,6 +80,11 @@ public sealed class WorkspaceService(
         // The live task is the source of truth: a stale "running" row must not lock the scan button.
         var active = scans.IsActive(id) ? runs.FirstOrDefault(run => run.Status == "running") : null;
         var last = runs.FirstOrDefault(run => run.Status != "running") ?? runs.FirstOrDefault(run => !ReferenceEquals(run, active));
+        // Searches of the last run that never finished (stopped, interrupted or failed). The desk offers
+        // Resume remaining for them; a fresh rescan ignores them.
+        var remainingSearches = active is null && last is not null
+            ? await db.ScanTasks.CountAsync(t => t.RunId == last.Id && t.Status != "done", cancellationToken)
+            : 0;
         return new WorkspaceDetailDto(
             workspace.Id, workspace.Title, workspace.Goal, profile, WorkspaceJson.ReadSourceOptions(workspace.SourceOptionsJson),
             workspace.CvFileName, workspace.CvText.Length, workspace.CvText, workspace.IntervalMinutes, workspace.ScheduleEnabled,
@@ -88,7 +93,10 @@ public sealed class WorkspaceService(
             active is null ? null : DtoMapper.MapRun(active),
             last is null ? null : DtoMapper.MapRun(last),
             workspace.ResumeText,
-            scans.IsPolishing(id));
+            scans.IsPolishing(id),
+            scans.PolishRemaining(id),
+            remainingSearches,
+            scans.IsPolishStopped(id));
     }
 
     public async Task<WorkspaceDetailDto> CreateAsync(CreateWorkspaceRequest request, CancellationToken cancellationToken = default)

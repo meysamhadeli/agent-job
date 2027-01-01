@@ -10,6 +10,8 @@ import type {
   Health,
   ListingDetail,
   ListingFilters,
+  ScanTask,
+  SearchQueueItem,
   ListingPage,
   ScanRun,
   WorkspaceDetail,
@@ -84,6 +86,17 @@ export const api = {
     request<{ run: ScanRun }>(`/workspaces/${id}/scan`, { method: 'POST' }),
   cancelScan: (id: string) =>
     request<void>(`/workspaces/${id}/scan/cancel`, { method: 'POST' }),
+  stopPolish: (id: string) =>
+    request<void>(`/workspaces/${id}/polish/stop`, { method: 'POST' }),
+  resumePolish: (id: string) =>
+    request<void>(`/workspaces/${id}/polish/resume`, { method: 'POST' }),
+  listRunTasks: (runId: string) => request<ScanTask[]>(`/runs/${runId}/tasks`),
+  resumeRun: (runId: string) =>
+    request<{ run: ScanRun }>(`/runs/${runId}/resume`, { method: 'POST' }),
+  listSearchQueue: (workspaceId: string) =>
+    request<SearchQueueItem[]>(`/workspaces/${workspaceId}/search-queue`),
+  skipSearchQueueItem: (workspaceId: string, taskId: string) =>
+    request<void>(`/workspaces/${workspaceId}/search-queue/${taskId}/skip`, { method: 'POST' }),
   retryScanNow: (id: string) =>
     request<void>(`/workspaces/${id}/scan/retry`, { method: 'POST' }),
   skipScanBoard: (id: string, board: string) =>
@@ -116,6 +129,7 @@ export const api = {
   listListings: (workspaceId: string, filters: ListingFilters, skip = 0) =>
     request<ListingPage>(`/workspaces/${workspaceId}/listings?${listingQuery(filters, skip)}`),
   getListing: (id: string) => request<ListingDetail>(`/listings/${id}`),
+  refreshListing: (id: string) => request<ListingDetail>(`/listings/${id}/refresh`, { method: 'POST' }),
   updateListing: (id: string, payload: { status?: string; starred?: boolean; notes?: string }) =>
     request<ListingDetail>(`/listings/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
 

@@ -52,6 +52,26 @@ public sealed class ScanRun
     public string? Error { get; set; }
 }
 
+/// <summary>
+/// One board's search for one term inside a scan run. It keeps the offset a resume continues from
+/// and why the search stopped, so an unfinished or failed search can be picked up again.
+/// </summary>
+public sealed class ScanTask
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid RunId { get; set; }
+    public Guid WorkspaceId { get; set; }
+    public string Term { get; set; } = "";
+    public string Board { get; set; } = "";
+    /// <summary>pending (still to search), done (term finished on this board) or failed (stopped with an error; resumable).</summary>
+    public string Status { get; set; } = "pending";
+    public int NextOffset { get; set; }
+    public int Attempts { get; set; }
+    public string? LastError { get; set; }
+    public DateTimeOffset? NextAttemptAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 public sealed class Listing
 {
     public Guid Id { get; set; } = Guid.NewGuid();

@@ -92,6 +92,7 @@ public sealed class CrawlerSettingsStore(CrawlerOptions defaults)
             LinkedInSearchPageDelayMilliseconds = defaults.LinkedInSearchPageDelayMilliseconds,
             LinkedInPageDelayMilliseconds = clean.LinkedInPageDelayMilliseconds,
             LinkedInPageBudgetSeconds = clean.LinkedInPageBudgetSeconds,
+            LinkedInDetailMinScore = defaults.LinkedInDetailMinScore,
             RateLimitRetryCount = defaults.RateLimitRetryCount,
             RateLimitRetryDelaySeconds = defaults.RateLimitRetryDelaySeconds,
             RateLimitCooldownMinutes = clean.RateLimitCooldownMinutes,

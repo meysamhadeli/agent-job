@@ -452,6 +452,228 @@ public class ScanServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ExecuteRun_resumes_a_failed_board_task_and_keeps_every_job()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        var options = new CrawlerOptions { RateLimitRetryCount = 0, RateLimitCooldownMinutes = 0 };
+        var failing = new FakeProvider
+        {
+            SearchHandler = _ => new CrawlerSearchResponse(
+                "search-failed",
+                new Dictionary<string, int>(),
+                [],
+                new Dictionary<string, string> { ["linkedin"] = "Unexpected board response" },
+                []),
+        };
+
+        await CreateService(failing, options).ExecuteRunAsync(workspaceId, runId);
+
+        var resumeRunId = Guid.NewGuid();
+        await using (var db = Factory().CreateDbContext())
+        {
+            var failedTask = await db.ScanTasks.SingleAsync(t => t.RunId == runId);
+            Assert.Equal("failed", failedTask.Status);
+            Assert.Equal(1, failedTask.Attempts);
+            Assert.Equal("Unexpected board response", failedTask.LastError);
+
+            db.ScanRuns.Add(new ScanRun
+            {
+                Id = resumeRunId,
+                WorkspaceId = workspaceId,
+                Trigger = "resume",
+                Status = "running",
+                Stage = "starting",
+                StartedAt = _time.GetUtcNow(),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var recovered = new FakeProvider
+        {
+            SearchHandler = request => new CrawlerSearchResponse(
+                $"search-{request.SearchTerm}",
+                new Dictionary<string, int> { ["linkedin"] = 1 },
+                [new CrawlerJob { Id = "li-1", Site = "linkedin", Title = "C# Developer", Company = "ACME", Location = "Berlin, Germany" }],
+                [],
+                []),
+        };
+
+        await CreateService(recovered, options).ExecuteRunAsync(workspaceId, resumeRunId, default, runId);
+
+        await using var check = await Factory().CreateDbContextAsync();
+        var resumed = await check.ScanRuns.FindAsync(resumeRunId);
+        Assert.Equal("completed", resumed!.Status);
+        Assert.Equal(1, resumed.FoundCount);
+        Assert.Single(recovered.SearchRequests);
+        Assert.Equal("done", (await check.ScanTasks.SingleAsync(t => t.RunId == resumeRunId)).Status);
+        // The failed row of the first run stays as history.
+        Assert.Equal("failed", (await check.ScanTasks.SingleAsync(t => t.RunId == runId)).Status);
+        Assert.Equal(1, await check.Listings.CountAsync(l => l.WorkspaceId == workspaceId && l.Source == "linkedin"));
+    }
+
+    [Fact]
+    public async Task Failed_search_stays_in_the_queue_after_three_automatic_tries()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        await using (var db = Factory().CreateDbContext())
+        {
+            db.ScanTasks.Add(new ScanTask
+            {
+                Id = Guid.NewGuid(),
+                RunId = runId,
+                WorkspaceId = workspaceId,
+                Term = "C#",
+                Board = "linkedin",
+                Status = "failed",
+                Attempts = ScanService.MaxSearchTries,
+                LastError = "HTTP 429",
+                UpdatedAt = _time.GetUtcNow(),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await CreateService(new FakeProvider()).ResumeDueSearchesAsync();
+
+        await using var check = Factory().CreateDbContext();
+        var task = await check.ScanTasks.SingleAsync(t => t.RunId == runId);
+        Assert.Equal("failed", task.Status);
+        Assert.Equal("HTTP 429", task.LastError);
+        Assert.Single(ScanService.LatestFailed(await check.ScanTasks.ToListAsync()));
+    }
+
+    [Fact]
+    public async Task Recover_interrupted_run_puts_its_open_searches_in_the_queue()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        await using (var db = Factory().CreateDbContext())
+        {
+            db.ScanTasks.Add(new ScanTask
+            {
+                Id = Guid.NewGuid(),
+                RunId = runId,
+                WorkspaceId = workspaceId,
+                Term = "C#",
+                Board = "linkedin",
+                Status = "pending",
+                UpdatedAt = _time.GetUtcNow(),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await CreateService(new FakeProvider()).RecoverInterruptedAsync();
+
+        await using var check = Factory().CreateDbContext();
+        var task = await check.ScanTasks.SingleAsync(t => t.RunId == runId);
+        Assert.Equal("pending", task.Status);
+        Assert.Equal(0, task.Attempts);
+        Assert.Equal("interrupted", (await check.ScanRuns.FindAsync(runId))!.Stage);
+    }
+
+    [Fact]
+    public async Task Restart_keeps_unfinished_searches_resumable_without_using_up_tries()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        await using (var db = Factory().CreateDbContext())
+        {
+            db.ScanTasks.Add(new ScanTask
+            {
+                Id = Guid.NewGuid(), RunId = runId, WorkspaceId = workspaceId, Term = "C#", Board = "linkedin",
+                Status = "pending", NextOffset = 40, Attempts = 2, UpdatedAt = _time.GetUtcNow(),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // Three app restarts in a row must not exhaust the queue's tries.
+        for (var restart = 0; restart < 3; restart++)
+            await CreateService(new FakeProvider()).RecoverInterruptedAsync();
+
+        await using var check = Factory().CreateDbContext();
+        var task = await check.ScanTasks.SingleAsync(t => t.RunId == runId);
+        Assert.Equal("pending", task.Status);
+        Assert.Equal(40, task.NextOffset);
+        Assert.Equal(2, task.Attempts);
+    }
+
+    [Fact]
+    public async Task Interrupted_run_with_pending_searches_resumes_without_a_click()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        await using (var db = Factory().CreateDbContext())
+        {
+            var run = await db.ScanRuns.FindAsync(runId);
+            run!.Stage = "interrupted";
+            run.Status = "failed";
+            db.ScanTasks.Add(new ScanTask
+            {
+                Id = Guid.NewGuid(), RunId = runId, WorkspaceId = workspaceId, Term = "C#", Board = "linkedin",
+                Status = "pending", NextOffset = 20, UpdatedAt = _time.GetUtcNow(),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await CreateService(new FakeProvider()).ResumeDueSearchesAsync();
+
+        await using var check = Factory().CreateDbContext();
+        Assert.Contains(await check.ScanRuns.ToListAsync(), r => r.Trigger == "resume" && r.WorkspaceId == workspaceId);
+    }
+
+    [Fact]
+    public async Task Manual_retry_resets_the_tries_of_failed_searches_and_auto_resume_keeps_them()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        await using (var db = Factory().CreateDbContext())
+        {
+            db.ScanTasks.Add(new ScanTask
+            {
+                Id = Guid.NewGuid(), RunId = runId, WorkspaceId = workspaceId, Term = "C#", Board = "indeed",
+                Status = "failed", Attempts = ScanService.MaxSearchTries, LastError = "429", UpdatedAt = _time.GetUtcNow(),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await CreateService(new FakeProvider()).ResumeScanAsync(runId);
+        await using (var check = Factory().CreateDbContext())
+        {
+            Assert.Equal(ScanService.MaxSearchTries, (await check.ScanTasks.FirstAsync(t => t.RunId == runId)).Attempts);
+        }
+
+        await CreateService(new FakeProvider()).ResumeScanAsync(runId, resetTries: true);
+        await using var after = Factory().CreateDbContext();
+        Assert.Equal(0, (await after.ScanTasks.FirstAsync(t => t.RunId == runId)).Attempts);
+    }
+
+    [Fact]
+    public async Task Fresh_rescan_drops_the_previous_search_tracks_of_the_workspace()
+    {
+        var (workspaceId, runId) = await SeedWorkspaceAsync();
+        var oldRunId = Guid.NewGuid();
+        await using (var db = Factory().CreateDbContext())
+        {
+            db.ScanRuns.Add(new ScanRun
+            {
+                Id = oldRunId, WorkspaceId = workspaceId, Trigger = "manual", Status = "failed",
+                Stage = "interrupted", StartedAt = _time.GetUtcNow(),
+            });
+            db.ScanTasks.Add(new ScanTask
+            {
+                Id = Guid.NewGuid(), RunId = oldRunId, WorkspaceId = workspaceId, Term = "Old term", Board = "linkedin",
+                Status = "failed", Attempts = 1, LastError = "old", UpdatedAt = _time.GetUtcNow(),
+            });
+            await db.SaveChangesAsync();
+        }
+        var provider = new FakeProvider
+        {
+            SearchHandler = _ => new CrawlerSearchResponse("ok", new Dictionary<string, int>(), [], [], []),
+        };
+
+        await CreateService(provider).ExecuteRunAsync(workspaceId, runId);
+
+        await using var check = Factory().CreateDbContext();
+        Assert.False(await check.ScanTasks.AnyAsync(t => t.RunId == oldRunId));
+        Assert.False(await check.ScanTasks.AnyAsync(t => t.Term == "Old term"));
+    }
+
+    [Fact]
     public async Task ExecuteRun_does_not_wait_on_a_board_without_a_rate_limit()
     {
         // Indeed has no rate limit: its failure is reported at once instead of burning the retry

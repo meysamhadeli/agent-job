@@ -21,7 +21,7 @@ public class CrawlerOptionsTests
     {
         var options = new CrawlerOptions();
 
-        Assert.Equal(10, CrawlerOptions.DefaultBatchSize);
+        Assert.Equal(50, CrawlerOptions.DefaultBatchSize);
         Assert.Equal(10, CrawlerOptions.MinBatchSize);
         Assert.Equal(7000, options.LinkedInSearchPageDelayMilliseconds);
         Assert.Equal(3, options.RateLimitRetryCount);

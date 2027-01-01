@@ -217,7 +217,10 @@ public sealed record WorkspaceDetailDto(
     ScanRunDto? ActiveRun,
     ScanRunDto? LastRun,
     string ResumeText = "",
-    bool Polishing = false);
+    bool Polishing = false,
+    int PolishRemaining = 0,
+    int RemainingSearches = 0,
+    bool PolishStopped = false);
 
 public sealed record CreateWorkspaceRequest(
     string? Title,
@@ -261,6 +264,28 @@ public sealed record AutofillMarkAppliedResultDto(
 public sealed record RefreshLogosResponseDto(int Updated);
 
 public sealed record StartScanResponseDto(ScanRunDto Run);
+
+public sealed record ScanTaskDto(
+    Guid Id,
+    string Term,
+    string Board,
+    string Status,
+    int NextOffset,
+    int Attempts,
+    string? LastError,
+    DateTimeOffset? NextAttemptAt,
+    DateTimeOffset UpdatedAt);
+
+/// <summary>A failed search waiting in the queue, with the run that can resume it.</summary>
+public sealed record SearchQueueItemDto(
+    Guid Id,
+    Guid RunId,
+    string Term,
+    string Board,
+    int NextOffset,
+    int Attempts,
+    string? LastError,
+    DateTimeOffset UpdatedAt);
 
 /// <summary>
 /// Free-text "describe the job you want" input for previewing search terms. With Exclude set, the
@@ -306,6 +331,13 @@ public sealed record RescoreResponseDto(int Total, int StrongMatches);
 
 public static class DtoMapper
 {
+    public static ScanTaskDto MapTask(ScanTask task) => new(
+        task.Id, task.Term, task.Board, task.Status, task.NextOffset, task.Attempts,
+        task.LastError, task.NextAttemptAt, task.UpdatedAt);
+
+    public static SearchQueueItemDto MapQueueItem(ScanTask task) => new(
+        task.Id, task.RunId, task.Term, task.Board, task.NextOffset, task.Attempts, task.LastError, task.UpdatedAt);
+
     public static ScanRunDto MapRun(ScanRun run)
     {
         var terms = WorkspaceJson.ReadList<string>(run.TermsJson);

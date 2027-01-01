@@ -111,6 +111,26 @@ public static class SchemaUpgrade
             );
             """,
             cancellationToken);
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "ScanTasks" (
+                "Id" TEXT NOT NULL CONSTRAINT "PK_ScanTasks" PRIMARY KEY,
+                "RunId" TEXT NOT NULL,
+                "WorkspaceId" TEXT NOT NULL,
+                "Term" TEXT NOT NULL,
+                "Board" TEXT NOT NULL,
+                "Status" TEXT NOT NULL,
+                "NextOffset" INTEGER NOT NULL,
+                "Attempts" INTEGER NOT NULL,
+                "LastError" TEXT NULL,
+                "NextAttemptAt" INTEGER NULL,
+                "UpdatedAt" INTEGER NOT NULL
+            );
+            """,
+            cancellationToken);
+        await db.Database.ExecuteSqlRawAsync(
+            "CREATE UNIQUE INDEX IF NOT EXISTS \"IX_ScanTasks_RunId_Term_Board\" ON \"ScanTasks\" (\"RunId\", \"Term\", \"Board\");",
+            cancellationToken);
         if (!await HasColumnAsync(db, "Workspaces", "CvFilePath", cancellationToken))
         {
             await db.Database.ExecuteSqlRawAsync(

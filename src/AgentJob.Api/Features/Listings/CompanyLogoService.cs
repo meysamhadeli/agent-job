@@ -200,7 +200,6 @@ public sealed class CompanyLogoService(
         var started = time.GetUtcNow();
         var lastCall = DateTimeOffset.MinValue;
         var requests = 0;
-        var done = 0;
         foreach (var (key, entry) in targets)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -216,7 +215,7 @@ public sealed class CompanyLogoService(
             }
             if (companyPages.Used >= companyPages.Limit) break;
             if (reportStage is not null)
-                await reportStage($"Looking up company logos ({++done} of {targets.Count})");
+                await reportStage("Looking up company logos");
             LinkedInPageResult result = new(LinkedInPageStatus.Failed, null);
             var attempts = 0;
             for (var attempt = 0; attempt <= maxRetries; attempt++)
@@ -359,7 +358,6 @@ public sealed class CompanyLogoService(
         var started = time.GetUtcNow();
         var requests = 0;
         var updated = 0;
-        var done = 0;
         foreach (var (key, entry) in targets)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -375,7 +373,7 @@ public sealed class CompanyLogoService(
             }
             if (!websitePages.TryUse()) break;
             if (reportStage is not null)
-                await reportStage($"Looking up company pictures ({++done} of {targets.Count})");
+                await reportStage("Looking up company pictures");
             requests++;
             string? logo = null;
             var site = entry.Site;

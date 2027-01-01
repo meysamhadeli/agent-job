@@ -51,9 +51,7 @@ Default boards for a new workspace are **LinkedIn + Indeed**; **XING** is ticked
 scraper in the API, so the boards above are the complete coverage list.
 
 > [!IMPORTANT]
-> **Requests per minute are limited on purpose.** Batches run **one after another** on every board
-> and 429 pauses grow on each retry, so a scan keeps working instead of being blocked after its
-> first burst.
+> Requests are limited on purpose: batches run **one after another** and 429 pauses grow on each retry.
 
 ---
 
@@ -66,14 +64,28 @@ scraper in the API, so the boards above are the complete coverage list.
   seniority, exclude keywords, **"Describe what you don't want"** (✦ AI draft), boards,
   posted-within, results per term, **Resume text** and CV upload.
 - **One-click preset** on the welcome screen: **Start C# / .NET — Germany** workspace.
-- **Rate-limit aware scanning**: every board call runs one at a time and is paced (a minimum gap
-  between pages, one read in flight per exit address), a 429 pauses, retries and grows a board
-  cooldown, and per-run lookup budgets cap logo and description page reads. Optional proxy rotation
-  in **Settings → Proxy** (no proxy address is hardcoded).
-- **A scan replaces the feed**: batches land live while the run works, and a background polish
-  fills in logos, full descriptions and scores afterwards (also heals an interrupted scan).
+- **Rate-limit aware scanning**: calls run one at a time with pauses; a 429 pauses, retries and
+  grows a cooldown. Optional proxies in **Settings → Proxy**.
+- **A scan replaces the feed**: the search runs first and saves every batch (raw previews appear
+  in the feed as they arrive). After the last batch all new listings are scored once, then their
+  details and company logos are completed in small chunks, and each chunk is re-scored. A
+  background polish fills in whatever a stopped or rate-limited chunk left unfinished (also heals
+  an interrupted scan). A polish pass stops after 20 minutes; the banner shows how many listings
+  are still left ("Finishing listings — N left"), and the rest is picked up by the next scan or restart.
 - Scan progress, **Retry now** / **Skip** pause controls and the run history live in the
   **notification bell** in the topbar.
+- **Failed-search queue**: every real board error (429, cooldown wait, dead proxy, timeout) lands in the
+  **Failed searches** grid and in the notification bell, so none is lost. **Retry** runs one now, **Skip**
+  drops it. Otherwise it retries automatically (about 2 min × attempt count); after 3 automatic tries it
+  stays in the grid (the count stops at 3) for a manual Retry or Skip, and a manual Retry starts the
+  count over. Opening a LinkedIn listing that has no description or logo yet reads its page on demand,
+  so listings skipped by the detail threshold (`LinkedInDetailMinScore`, default 50) fill in when opened. The queue survives
+  restarts. **Stopping a scan** is not a failure: the batch ends, and searches it did not finish are
+  kept as pending (resumed by **Run scan** / resume), never listed as failed.
+- **Resume or rescan**: when the last scan stopped with unfinished searches (app closed, internet lost,
+  or Stop), the desk shows **Resume remaining (N left)**, which continues each board and term from its
+  saved offset and keeps the listings already found. **Rescan from scratch** (asks first) clears the feed
+  and all old search tracks, then starts a completely fresh scan. An app restart does not use up a try.
 
 ### 🎯 Scoring and tracking
 
@@ -151,11 +163,9 @@ docker compose -f deployments/docker-compose.yml up --build
 ```
 
 - UI: **http://localhost:5173** · API: **http://localhost:5229**
-- Data is the **same folder** as the local run: the container bind-mounts
-  `%APPDATA%\AgentJob\App_Data` (`Storage__DatabasePath=App_Data/autojob.db`), so the workspaces,
-  listings and settings you saved with `dotnet run` or the desktop app are right there. Point
-  `AGENTJOB_DATA_DIR` at another folder to use a different database. Only one API at a time may
-  write the SQLite file, so stop the local API before `docker compose up`.
+- Uses the **same data folder** as the local run (`%APPDATA%\AgentJob\App_Data`). Only one API may
+  write the SQLite file at a time, so stop the local API before `docker compose up`, or point
+  `AGENTJOB_DATA_DIR` elsewhere.
 - A proxy started on the host (Settings → Proxy, e.g. `http://127.0.0.1:3129`) is reached through
   `host.docker.internal`; the compose file maps that name for Linux hosts.
 - The container ships **no browser**; Playwright-only steps are skipped, the board scrapers work without one.

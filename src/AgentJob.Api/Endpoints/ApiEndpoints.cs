@@ -40,6 +40,8 @@ public static class ApiEndpoints
         workspaces.MapPost("/{id:guid}/scan/cancel", CancelScanAsync);
         workspaces.MapPost("/{id:guid}/scan/retry", RetryScanNowAsync);
         workspaces.MapPost("/{id:guid}/scan/skip", SkipScanBoardAsync);
+        workspaces.MapPost("/{id:guid}/polish/stop", StopPolishAsync);
+        workspaces.MapPost("/{id:guid}/polish/resume", ResumePolishAsync);
         workspaces.MapPost("/{id:guid}/suggest-terms", SuggestSearchTermsAsync);
         workspaces.MapPost("/suggest-terms", SuggestSearchTermsDraftAsync);
         workspaces.MapPost("/{id:guid}/draft-description", DraftDescriptionAsync);
@@ -47,11 +49,15 @@ public static class ApiEndpoints
         workspaces.MapPost("/{id:guid}/logos/refresh", RefreshLogosAsync);
         workspaces.MapPost("/{id:guid}/descriptions/heal", HealDescriptionsAsync);
         workspaces.MapGet("/{id:guid}/runs", ListRunsAsync);
+        workspaces.MapGet("/{id:guid}/search-queue", ListSearchQueueAsync);
+        workspaces.MapPost("/{id:guid}/search-queue/{taskId:guid}/skip", SkipQueuedSearchAsync);
         workspaces.MapGet("/{id:guid}/listings", ListListingsAsync);
         workspaces.MapGet("/{id:guid}/export", ExportAsync);
 
         var runs = api.MapGroup("/runs");
         runs.MapGet("/{id:guid}", GetRunAsync);
+        runs.MapGet("/{id:guid}/tasks", ListRunTasksAsync);
+        runs.MapPost("/{id:guid}/resume", ResumeRunAsync);
 
         var listings = api.MapGroup("/listings");
         listings.MapGet("/{id:guid}", GetListingAsync);
@@ -194,6 +200,18 @@ public static class ApiEndpoints
         return Results.NoContent();
     }
 
+    private static IResult StopPolishAsync(Guid id, ScanService service)
+    {
+        if (!service.StopPolishing(id)) throw new NotFoundException("The listings are not being finished right now.");
+        return Results.NoContent();
+    }
+
+    private static IResult ResumePolishAsync(Guid id, ScanService service)
+    {
+        service.ResumePolishing(id);
+        return Results.NoContent();
+    }
+
     private static IResult RetryScanNowAsync(Guid id, ScanService service)
     {
         if (!service.RetryNow(id)) throw new NotFoundException("The scan is not waiting for a retry.");
@@ -295,6 +313,48 @@ public static class ApiEndpoints
             ?? throw new AgentJob.Api.Features.Common.NotFoundException("Scan run not found.");
         return Results.Ok(DtoMapper.MapRun(run));
     }
+
+    /// <summary>The failed searches of a workspace: the newest row of each term and board decides.</summary>
+    private static async Task<IResult> ListSearchQueueAsync(Guid id, IDbContextFactory<AgentJobDb> dbFactory, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        if (!await db.Workspaces.AnyAsync(w => w.Id == id, cancellationToken))
+            throw new AgentJob.Api.Features.Common.NotFoundException("Workspace not found.");
+        var rows = await db.ScanTasks.AsNoTracking()
+            .Where(t => t.WorkspaceId == id)
+            .OrderByDescending(t => t.UpdatedAt)
+            .Take(5000)
+            .ToListAsync(cancellationToken);
+        var queue = AgentJob.Api.Features.Scans.ScanService.LatestFailed(rows).Select(DtoMapper.MapQueueItem).ToList();
+        return Results.Ok(queue);
+    }
+
+    /// <summary>Drops a failed search from the queue. Its older rows are hidden by this newest one.</summary>
+    private static async Task<IResult> SkipQueuedSearchAsync(Guid id, Guid taskId, IDbContextFactory<AgentJobDb> dbFactory, TimeProvider time, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var task = await db.ScanTasks.FirstOrDefaultAsync(t => t.Id == taskId && t.WorkspaceId == id, cancellationToken)
+            ?? throw new AgentJob.Api.Features.Common.NotFoundException("Search not found.");
+        task.Status = "done";
+        task.LastError = "Skipped by the user.";
+        task.UpdatedAt = time.GetUtcNow();
+        await db.SaveChangesAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ListRunTasksAsync(Guid id, IDbContextFactory<AgentJobDb> dbFactory, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var tasks = await db.ScanTasks.AsNoTracking()
+            .Where(t => t.RunId == id)
+            .OrderBy(t => t.Term)
+            .ThenBy(t => t.Board)
+            .ToListAsync(cancellationToken);
+        return Results.Ok(tasks.Select(DtoMapper.MapTask).ToList());
+    }
+
+    private static async Task<IResult> ResumeRunAsync(Guid id, ScanService service, CancellationToken cancellationToken) =>
+        Results.Accepted($"/api/runs/{id}", new StartScanResponseDto(await service.ResumeScanAsync(id, cancellationToken, resetTries: true)));
 
     private static async Task<IResult> ListListingsAsync(
         Guid id,

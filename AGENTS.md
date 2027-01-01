@@ -110,6 +110,21 @@ Gotchas:
   board just throttled. A configured proxy list whose addresses all fail the check is never
   bypassed for the direct connection (that is the blocked exit): the provider re-checks the
   list a few times with a short pause and only then ends the batch with the proxy error.
+- Scan tasks are durable: every scan run has one `ScanTask` row per (run, term, board)
+  (`Entities.cs`, unique index `IX_ScanTasks_RunId_Term_Board`), updated at each per-batch save with
+  `NextOffset`, `Status` (`pending` / `failed` / `done`), `Attempts`, `LastError`, `NextAttemptAt`.
+  `GET /api/runs/{id}/tasks` lists them; `POST /api/runs/{id}/resume` starts a run that continues the
+  non-done tasks from their offsets (keeps the existing listings, no feed clear). The failed
+  searches are shown in the **Failed searches** grid (`ListingFeed.tsx`, Retry / Skip via
+  `resumeRun`). `ScanScheduler` calls `ResumeDueSearchesAsync` every 30 s: a failed row is resumed
+  after 2 min × attempts; a row with `MaxSearchTries` (3) failed tries is no longer auto-resumed but stays
+  `failed` in the grid (manual Retry / Skip). Restart durability: `RecoverInterruptedAsync` marks an
+  interrupted run `failed` (stage `interrupted`) and its open searches `pending` via `PendOpenSearchesAsync`
+  (offset kept, no attempt counted). `WorkspaceDetailDto.RemainingSearches` counts the last run's non-done
+  tasks and drives the desk's **Resume remaining** / **Rescan from scratch** banner. A fresh scan
+  (`ExecuteRunAsync` without `resumeFromRunId`) deletes the workspace's older `ScanTasks`. Every board error and cooldown wait writes both a notification
+  issue and a failed task row (`taskError` in the batch save; cooldown call site). Known limit: `resultsLimit`
+  counts only new listings on a resumed run.
 - Board search is throttled and rate-limit aware: `ScanService` asks **one board per
   call**, so every batch has one clear outcome: a returned batch is a `success` issue,
   a board failure is an `error` issue that names the reason in plain words
@@ -232,8 +247,13 @@ Gotchas:
   are the only way past the first 60 per term (`ResultsPerTerm` accepts up to 2000, default
   1000; `CrawlerOptions.MaxResultsPerRequest` caps one batch ask at 1000) — proxies remain
   the only way past a board's quota entirely.
-  Every batch is completed the moment it arrives (`ScanService.EnrichBatchAsync` +
-  `ScoreBatchAsync`), not after the whole search: its LinkedIn job pages are read
+  Scan order is two-phase: every search batch is only fetched and saved first (raw previews
+  in the feed). After the last batch, all new listings are scored once (`ScoreBatchAsync`),
+  then the survivors are completed in chunks of `CrawlerOptions.MaxDetailBatchSize`
+  (`EnrichBatchAsync`: company logos, descriptions, LinkedIn pages), and each chunk is
+  re-scored. Failed page reads are not retried inside that phase (`LinkedInPending` is
+  cleared per chunk); the background polish fills them later. The completion step below
+  describes what each chunk does: its LinkedIn job pages are read
   (`EnrichLinkedInAsync`), company logos filled (`CompanyLogoService`), run-on
   descriptions healed (`DescriptionHealService`) and the listings scored, so the desk
   shows logos, full text and match scores while the scan still runs — a stopped or
@@ -251,8 +271,10 @@ Gotchas:
   LinkedIn listing pages (7 of 10)", and two refused reads end the step — so a card
   arrives with its description instead of the desk sitting on "Finishing" afterwards.
   What is left over is read by the
-  background polish, which runs the same pacer with `patient: true` and a 60-minute page
-  budget per chunk: a refused listing goes back to the end of the queue and is asked
+  background polish, which runs the same pacer with `patient: true` and a 20-minute total
+  cap per pass (`ScanService.PolishWindow`, shared across chunks; `PolishRemaining` feeds the
+  banner's "N left" via `WorkspaceDetailDto.PolishRemaining`), and each listing is asked at
+  most once per pass (`LinkedInPending` cleared per chunk): a refused listing goes back to the end of the queue and is asked
   again after the pacer's pause, and it saves after every page so the desk fills while
   the polish runs. Three refused reads in a row (without one page coming back) end the
   chunk (`PatientBlockLimit`): the address is blocked beyond a normal window, so the
@@ -593,4 +615,8 @@ Removed / do not resurrect:
 ## Docs
 
 - `README.md` — feature summary + how to run.
+
+When a change adds or alters a user-visible feature, a run/build step, a setting or a
+behaviour the README describes, update `README.md` in the same task (e.g. the failed-search
+queue). Keep the README in sync with the web and desktop builds.
 - `src/AgentJob.Extension/README.md` — extension install and behavior.

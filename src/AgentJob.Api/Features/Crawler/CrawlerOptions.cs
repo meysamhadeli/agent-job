@@ -27,7 +27,7 @@ public sealed class CrawlerOptions
     /// size is a workspace setting (<c>SourceOptions.JobsPerBatch</c>); this is only the default
     /// the dialog pre-fills and the clamp range the scan uses.
     /// </summary>
-    public const int DefaultBatchSize = 10;
+    public const int DefaultBatchSize = 50;
 
     /// <summary>Listings one background polish chunk heals at a time.</summary>
     public const int PolishChunkSize = 25;
@@ -72,6 +72,9 @@ public sealed class CrawlerOptions
     /// What a batch does not reach is read with the next batch. 0 disables the limit.
     /// </summary>
     public int LinkedInPageBudgetSeconds { get; set; } = 360;
+
+    /// <summary>Match score a LinkedIn listing needs before its job page is read. 0 reads every listing.</summary>
+    public int LinkedInDetailMinScore { get; set; } = 50;
 
     /// <summary>How many LinkedIn company pages one scan may read to find missing company logos.</summary>
     public int LinkedInLogoRequestsPerRun { get; set; } = 60;

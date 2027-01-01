@@ -1,7 +1,8 @@
 import { FEED_STAGE_TABS } from '../applicationState';
 import { applicantsLabel, postedAgo, scoreTier, sourceLabel, statusLabel, workplaceLabel } from '../format';
 import { SearchIcon, StarIcon } from '../icons';
-import type { ListingCounts, ListingFilters, ListingPage, ListingSummary } from '../types';
+import { readableError } from '../readableError';
+import type { ListingCounts, ListingFilters, ListingPage, ListingSummary, SearchQueueItem } from '../types';
 import ListingAvatar from './ListingAvatar';
 
 interface Props {
@@ -16,6 +17,12 @@ interface Props {
   scanning: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
+  queue: SearchQueueItem[];
+  queueView: boolean;
+  onQueueViewChange: (open: boolean) => void;
+  canResume: boolean;
+  onRetryQueueItem: (item: SearchQueueItem) => void;
+  onSkipQueueItem: (item: SearchQueueItem) => void;
 }
 
 function tabsFor(counts: ListingCounts | undefined) {
@@ -42,28 +49,48 @@ export default function ListingFeed({
   scanning,
   loadingMore,
   onLoadMore,
+  queue,
+  queueView,
+  onQueueViewChange,
+  canResume,
+  onRetryQueueItem,
+  onSkipQueueItem,
 }: Props) {
   const tabs = tabsFor(page?.counts);
+  const stateTab = (tab: { id: string; label: string; count: number | null }) => (
+    <button
+      key={tab.id}
+      role="tab"
+      aria-selected={!queueView && filters.app === tab.id}
+      className={`status-tab ${!queueView && filters.app === tab.id ? 'is-active' : ''}`}
+      onClick={() => {
+        onQueueViewChange(false);
+        onFiltersChange({ app: tab.id });
+      }}
+    >
+      {tab.label}
+      {tab.count != null && <span className="tab-count">{tab.count}</span>}
+    </button>
+  );
 
   return (
     <section className="feed" aria-label="Listings">
       <div className="feed-tools">
         <div className="status-tabs" role="tablist" aria-label="Application state">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              role="tab"
-              aria-selected={filters.app === tab.id}
-              className={`status-tab ${filters.app === tab.id ? 'is-active' : ''}`}
-              onClick={() => onFiltersChange({ app: tab.id })}
-            >
-              {tab.label}
-              {tab.count != null && <span className="tab-count">{tab.count}</span>}
-            </button>
-          ))}
+          {tabs.slice(0, 1).map(stateTab)}
+          <button
+            role="tab"
+            aria-selected={queueView}
+            className={`status-tab ${queueView ? 'is-active' : ''}`}
+            onClick={() => onQueueViewChange(!queueView)}
+          >
+            Failed searches
+            {queue.length > 0 && <span className="tab-count">{queue.length}</span>}
+          </button>
+          {tabs.slice(1).map(stateTab)}
         </div>
 
-        <div className="filter-row">
+        <div className="filter-row" hidden={queueView}>
           <div className="search-box">
             <SearchIcon />
             <input
@@ -78,13 +105,56 @@ export default function ListingFeed({
       </div>
 
       <div className="feed-count">
-        <span>{page ? `${page.items.length} of ${page.total} listing${page.total === 1 ? '' : 's'}` : '\u00a0'}</span>
+        <span>
+          {queueView
+            ? `${queue.length} failed search${queue.length === 1 ? '' : 'es'}`
+            : page
+              ? `${page.items.length} of ${page.total} listing${page.total === 1 ? '' : 's'}`
+              : '\u00a0'}
+        </span>
         <span className="feed-select-tools">
           {scanning && <span className="scanning-note">Scanning boards…</span>}
         </span>
       </div>
 
-      <div className="feed-list" role="list">
+      {queueView && (
+        <div className="queue-list" role="list">
+          {queue.length === 0 && (
+            <div className="feed-empty">
+              <h3>No failed searches</h3>
+              <p>Every search of the latest scans finished.</p>
+            </div>
+          )}
+          {queue.map((item) => (
+            <div className="queue-row" role="listitem" key={item.id}>
+              <div className="queue-main">
+                <strong>{item.term}</strong>
+                <span className="queue-board">{item.board}</span>
+              </div>
+              <div className="queue-state">
+                Failed · {item.nextOffset} read · {item.attempts} {item.attempts === 1 ? 'attempt' : 'attempts'} of 3
+              </div>
+              {item.lastError && <div className="queue-error">{readableError(item.lastError)}</div>}
+              <div className="queue-actions">
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  disabled={!canResume}
+                  title={canResume ? 'Continue this search from where it stopped' : 'Wait for the running scan to finish'}
+                  onClick={() => onRetryQueueItem(item)}
+                >
+                  Retry
+                </button>
+                <button type="button" className="btn subtle small" onClick={() => onSkipQueueItem(item)}>
+                  Skip
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="feed-list" role="list" hidden={queueView}>
         {!page && loading && (
           <div className="row-skeletons" aria-hidden="true">
             {Array.from({ length: 6 }).map((_, index) => (

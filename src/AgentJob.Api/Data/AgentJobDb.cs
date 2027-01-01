@@ -11,6 +11,7 @@ public sealed class AgentJobDb(DbContextOptions<AgentJobDb> options) : DbContext
 
     public DbSet<Workspace> Workspaces => Set<Workspace>();
     public DbSet<ScanRun> ScanRuns => Set<ScanRun>();
+    public DbSet<ScanTask> ScanTasks => Set<ScanTask>();
     public DbSet<Listing> Listings => Set<Listing>();
     public DbSet<AppSetting> AppSettings => Set<AppSetting>();
     public DbSet<CandidateProfile> CandidateProfiles => Set<CandidateProfile>();
@@ -59,6 +60,17 @@ public sealed class AgentJobDb(DbContextOptions<AgentJobDb> options) : DbContext
             entity.Property(x => x.StartedAt).HasConversion(TimestampConverter);
             entity.Property(x => x.FinishedAt).HasConversion(TimestampConverter);
             entity.HasIndex(x => new { x.WorkspaceId, x.StartedAt });
+        });
+
+        model.Entity<ScanTask>(entity =>
+        {
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Term).HasMaxLength(300);
+            entity.Property(x => x.Board).HasMaxLength(50);
+            entity.Property(x => x.Status).HasMaxLength(20);
+            entity.Property(x => x.NextAttemptAt).HasConversion(TimestampConverter);
+            entity.Property(x => x.UpdatedAt).HasConversion(TimestampConverter);
+            entity.HasIndex(x => new { x.RunId, x.Term, x.Board }).IsUnique();
         });
 
         model.Entity<Listing>(entity =>

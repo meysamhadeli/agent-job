@@ -1,8 +1,8 @@
 namespace AgentJob.Api.Features.Scans;
 
 /// <summary>
-/// Scans start only when the user presses Run scan. This hosted service keeps the
-/// startup recovery step that marks scans interrupted by a restart as failed.
+/// Marks scans interrupted by a restart as failed, then retries the queued searches
+/// automatically until they succeed or use up their tries.
 /// </summary>
 public sealed class ScanScheduler(
     ScanService scans,
@@ -17,6 +17,19 @@ public sealed class ScanScheduler(
         catch (Exception error) when (error is not OperationCanceledException)
         {
             logger.LogWarning(error, "Could not recover interrupted scans");
+        }
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+            try
+            {
+                await scans.ResumeDueSearchesAsync(stoppingToken);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                logger.LogWarning(error, "Could not resume queued searches");
+            }
         }
     }
 }
